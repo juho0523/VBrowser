@@ -1,0 +1,20 @@
+const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('host', {
+  addGuest: () => ipcRenderer.send('add-guest'),
+  closeGuest: (id) => ipcRenderer.send('close-guest', id),
+  selectGuest: (id) => ipcRenderer.send('select-guest', id),
+  addWindow: () => ipcRenderer.send('add-window'),
+  closeWindow: (winId) => ipcRenderer.send('close-window', winId),
+  selectWindow: (winId) => ipcRenderer.send('select-window', winId),
+  toggleSupervisor: () => ipcRenderer.send('toggle-supervisor'),
+  toggleLayout: () => ipcRenderer.send('toggle-layout'),
+  navigate: (input) => ipcRenderer.send('navigate', input),
+  navAction: (action) => ipcRenderer.send('nav-action', action),
+  chooseExtension: () => ipcRenderer.send('choose-extension'),
+  loadDetectedExtension: (extPath) => ipcRenderer.send('load-detected-extension', extPath),
+  rescanExtensions: () => ipcRenderer.send('rescan-extensions'),
+  openExtensionUi: () => ipcRenderer.send('open-extension-ui'),
+  openSupervisorExtensionUi: () => ipcRenderer.send('open-supervisor-extension-ui'),
+  writeDiagnostic: () => ipcRenderer.send('write-diagnostic'),
+  onState: (callback) => ipcRenderer.on('state', (_e, state) => callback(state)),
+});

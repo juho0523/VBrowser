@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>VBrowser Host</title>
+<style>
+  * { box-sizing: border-box; margin: 0; font-family: system-ui, sans-serif; }
+  body { background: #17171f; color: #eee; padding: 8px 10px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .row + .row { margin-top: 8px; }
+  .row-label { font-size: 11px; color: #888; width: 34px; flex: none; }
+  button, select { background: #2c2c36; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+  button:hover { background: #3a3a48; }
+  button:disabled { opacity: .35; cursor: default; }
+  button.toggled { background: #2e4a3a; border-color: #3f6b52; }
+  .chip { display: flex; align-items: center; gap: 6px; max-width: 260px; }
+  .chip.active { background: #4a5cff; border-color: #4a5cff; }
+  .chip.window.active { background: #6b4aff; border-color: #6b4aff; }
+  .chip .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chip .close { padding: 0 4px; border: none; background: transparent; }
+  #address { flex: 1; background: #101016; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 6px 10px; font-size: 13px; outline: none; }
+  #detected { flex: 1; min-width: 0; }
+  .spacer { flex: 1; }
+  .status { font-size: 11px; color: #aaa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <span class="row-label">VB</span>
+    <span class="row" id="chips"></span>
+    <span class="spacer"></span>
+    <button id="supervisor-toggle" title="왼쪽 총괄 패널 보이기/숨기기">총괄 패널</button>
+    <button id="layout">전부 보기</button>
+  </div>
+  <div class="row">
+    <span class="row-label">창</span>
+    <span class="row" id="window-chips"></span>
+  </div>
+  <div class="row">
+    <button id="back">←</button>
+    <button id="forward">→</button>
+    <button id="reload">⟳</button>
+    <input id="address" placeholder="주소 입력 (활성 VB의 활성 창으로 이동)">
+  </div>
+  <div class="row">
+    <select id="detected" title="설치된 브라우저에서 찾은 확장 프로그램"></select>
+    <button id="load-detected">이 확장 불러오기</button>
+    <button id="rescan" title="확장 다시 찾기">↻</button>
+    <button id="extension">폴더 직접 선택</button>
+    <button id="open-ui" title="활성 VB 안에 새 창으로 확장 UI 페이지 열기">확장 UI 열기 (VB)</button>
+    <button id="open-supervisor-ui" title="총괄 패널 안에서 확장 UI 페이지 열기">확장 UI 열기 (총괄)</button>
+    <button id="diagnostic" title="진단 리포트를 다운로드 폴더에 저장">진단 저장</button>
+  </div>
+  <div class="row"><span class="status" id="status"></span></div>
+<script>
+  const chipsEl = document.getElementById('chips');
+  const windowChipsEl = document.getElementById('window-chips');
+  const addressEl = document.getElementById('address');
+  const backBtn = document.getElementById('back');
+  const forwardBtn = document.getElementById('forward');
+  const statusEl = document.getElementById('status');
+  const detectedEl = document.getElementById('detected');
+  const loadDetectedBtn = document.getElementById('load-detected');
+  const supervisorToggleBtn = document.getElementById('supervisor-toggle');
+  const layoutBtn = document.getElementById('layout');
+  let lastCandidateKey = '';
+
+  function renderCandidates(state) {
+    const key = state.candidates.map((c) => c.path).join('|');
+    if (key === lastCandidateKey) return;
+    lastCandidateKey = key;
+    const previous = detectedEl.value;
+    detectedEl.innerHTML = '';
+    if (!state.candidates.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '설치된 브라우저에서 확장을 못 찾음 (폴더 직접 선택 사용)';
+      detectedEl.appendChild(opt);
+    }
+    for (const c of state.candidates) {
+      const opt = document.createElement('option');
+      opt.value = c.path;
+      opt.textContent = `${c.name} ${c.version} · ${c.browser}/${c.profile}`;
+      opt.title = c.path;
+      detectedEl.appendChild(opt);
+    }
+    // Keep the user's pick across re-renders; default to the current
+    // extension if it is among the candidates, else the first (Muse first).
+    if ([...detectedEl.options].some((o) => o.value === previous)) detectedEl.value = previous;
+    else if (state.extensionPath) detectedEl.value = state.extensionPath;
+    loadDetectedBtn.disabled = !detectedEl.value;
+  }
+
+  function chip(label, title, active, onSelect, onClose) {
+    const el = document.createElement('button');
+    el.className = 'chip' + (active ? ' active' : '');
+    el.title = title;
+    const text = document.createElement('span');
+    text.className = 'label';
+    text.textContent = label;
+    el.appendChild(text);
+    if (onClose) {
+      const close = document.createElement('span');
+      close.className = 'close';
+      close.textContent = '✕';
+      close.onclick = (e) => { e.stopPropagation(); onClose(); };
+      el.appendChild(close);
+    }
+    el.onclick = onSelect;
+    return el;
+  }
+
+  function render(state) {
+    // VB group chips
+    chipsEl.innerHTML = '';
+    for (const guest of state.guests) {
+      chipsEl.appendChild(chip(
+        `${guest.name} (창 ${guest.windows.length})`,
+        `${guest.partition} · ${guest.extensionStatus}`,
+        guest.id === state.activeGuestId,
+        () => window.host.selectGuest(guest.id),
+        () => window.host.closeGuest(guest.id),
+      ));
+    }
+    const addGuest = document.createElement('button');
+    addGuest.textContent = '+ VB 추가';
+    addGuest.onclick = () => window.host.addGuest();
+    chipsEl.appendChild(addGuest);
+
+    supervisorToggleBtn.className = state.supervisorVisible ? 'toggled' : '';
+    layoutBtn.textContent = state.layout === 'grid' ? '하나만 보기' : '전부 보기';
+
+    // Window chips of the active VB
+    windowChipsEl.innerHTML = '';
+    const active = state.guests.find((g) => g.id === state.activeGuestId);
+    if (active) {
+      for (const w of active.windows) {
+        const el = chip(
+          w.title,
+          w.url,
+          w.id === active.activeWindowId,
+          () => window.host.selectWindow(w.id),
+          active.windows.length > 1 ? () => window.host.closeWindow(w.id) : null,
+        );
+        el.classList.add('window');
+        windowChipsEl.appendChild(el);
+      }
+      const addWindow = document.createElement('button');
+      addWindow.textContent = '+ 새 창';
+      addWindow.onclick = () => window.host.addWindow();
+      windowChipsEl.appendChild(addWindow);
+    }
+
+    renderCandidates(state);
+
+    const activeWindow = active?.windows.find((w) => w.id === active.activeWindowId);
+    if (active && activeWindow) {
+      if (document.activeElement !== addressEl) addressEl.value = activeWindow.url;
+      backBtn.disabled = !activeWindow.canGoBack;
+      forwardBtn.disabled = !activeWindow.canGoForward;
+      statusEl.textContent =
+        `총괄: ${state.supervisor?.extensionStatus || '-'} · ` +
+        `${active.name}/${activeWindow.id} · ${active.partition} · ${active.extensionStatus}` +
+        (state.extensionPath ? ` · ${state.extensionPath}` : '') +
+        (state.diagnosticPath ? ` · 진단 저장됨: ${state.diagnosticPath}` : '');
+      statusEl.title = statusEl.textContent;
+    }
+  }
+
+  window.host.onState(render);
+  backBtn.onclick = () => window.host.navAction('back');
+  forwardBtn.onclick = () => window.host.navAction('forward');
+  document.getElementById('reload').onclick = () => window.host.navAction('reload');
+  document.getElementById('extension').onclick = () => window.host.chooseExtension();
+  document.getElementById('rescan').onclick = () => window.host.rescanExtensions();
+  document.getElementById('open-ui').onclick = () => window.host.openExtensionUi();
+  document.getElementById('open-supervisor-ui').onclick = () => window.host.openSupervisorExtensionUi();
+  document.getElementById('diagnostic').onclick = () => window.host.writeDiagnostic();
+  supervisorToggleBtn.onclick = () => window.host.toggleSupervisor();
+  layoutBtn.onclick = () => window.host.toggleLayout();
+  loadDetectedBtn.onclick = () => {
+    if (detectedEl.value) window.host.loadDetectedExtension(detectedEl.value);
+  };
+  detectedEl.onchange = () => { loadDetectedBtn.disabled = !detectedEl.value; };
+  addressEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') window.host.navigate(addressEl.value);
+  });
+</script>
+</body>
+</html>
