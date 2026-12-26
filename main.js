@@ -84,7 +84,8 @@ const contextMenuItems = new Map(); // holderId -> Map<itemId,item>
 const extensionAlarms = new Map(); // holderId -> Map<name,{name,scheduledTime,periodInMinutes,timer}>
 const sidePanelState = new Map(); // holderId -> {openPanelOnActionClick,path,enabled}
 const debuggerAttachments = new Map(); // webContentsId -> {holderId,extensionId}
-let extensionPopup = null;  // { view, holderId }
+let extensionPopup = null;  // docked side panel { view, header, divider, holderId }
+let extensionPanelWidth = 400;
 const closingWebContents = new Set();
 let suppressSelectCallback = false;
 let startupComplete = false; // focus/select events during restore must not steal focus
@@ -113,6 +114,9 @@ function loadConfig() {
     if (typeof c.supervisorVisible === 'boolean') supervisorVisible = c.supervisorVisible;
     if (typeof c.toolbarExpanded === 'boolean') toolbarExpanded = c.toolbarExpanded;
     if (c.layout === 'grid' || c.layout === 'single') layout = c.layout;
+    if (Number.isFinite(c.extensionPanelWidth)) {
+      extensionPanelWidth = Math.min(640, Math.max(300, c.extensionPanelWidth));
+    }
     if (Number.isFinite(c.supervisorWidth)) {
       supervisorWidth = Math.min(SUPERVISOR_WIDTH_MAX, Math.max(SUPERVISOR_WIDTH_MIN, c.supervisorWidth));
     }
@@ -134,7 +138,7 @@ function saveConfig() {
     const tmp = configPath() + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({
       extensionPath, nextGuestNumber, supervisorVisible, toolbarExpanded,
-      supervisorWidth, layout,
+      supervisorWidth, extensionPanelWidth, layout,
       activeGuestId, focusedHolderId,
       supervisor: supervisor ? serializeHolder(supervisor) : null,
       guests: [...guests.values()].map(serializeHolder),
@@ -784,14 +788,19 @@ function extensionUiUrl(holder) {
   return `chrome-extension://${holder.extensionId}/${String(uiPath).replace(/^\/+/, '')}`;
 }
 
-// Chrome-style extension popup: an overlay anchored to the focused pane,
-// instead of replacing the page underneath.
+// Chrome-style extension side panel: docked on the right, persistent
+// until closed, labeled with the holder it belongs to. Content shrinks
+// to make room instead of being covered.
 function closeExtensionPopup() {
   if (!extensionPopup) return;
   const holderId = extensionPopup.holderId;
-  win.contentView.removeChildView(extensionPopup.view);
-  extensionPopup.view.webContents.close();
+  for (const v of [extensionPopup.view, extensionPopup.header, extensionPopup.divider]) {
+    if (!v) continue;
+    win.contentView.removeChildView(v);
+    v.webContents.close();
+  }
   extensionPopup = null;
+  relayout();
   emitExtensionEvent(holderId, 'sidePanel', 'onClosed', [{ windowId: win ? win.id : 0 }]);
   sendState();
 }
@@ -813,15 +822,34 @@ function openExtensionPopup(holder, pathOverride) {
     session: session.fromPartition(holder.partition),
     contextIsolation: true, nodeIntegration: false, sandbox: true,
   }});
-  extensionPopup = { view, holderId: holder.id };
+  const header = new WebContentsView({ webPreferences: {
+    preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
+  }});
+  const panelDivider = new WebContentsView({ webPreferences: {
+    preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
+  }});
+  extensionPopup = { view, header, divider: panelDivider, holderId: holder.id };
   win.contentView.addChildView(view);
-  view.webContents.on('before-input-event', (_e, input) => {
-    if (input.type === 'keyDown' && input.key === 'Escape') closeExtensionPopup();
-  });
+  win.contentView.addChildView(header);
+  win.contentView.addChildView(panelDivider);
+  const holderLabel = holder.isSupervisor ? 'Supervisor' : holder.name;
+  const dotColor = holder.isSupervisor ? '#2e9e5b' : '#3b82f6';
+  header.webContents.loadURL('data:text/html,' + encodeURIComponent(
+    '<body style="margin:0;height:100vh;display:flex;align-items:center;gap:8px;padding:0 10px;' +
+    'font:13px system-ui,sans-serif;background:#f4f4f5;color:#18181b;border-bottom:1px solid #d4d4d8;box-sizing:border-box">' +
+    `<span style="width:9px;height:9px;border-radius:50%;background:${dotColor};flex:none"></span>` +
+    `<span style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${holderLabel}</span>` +
+    '<span style="color:#71717a">extension</span>' +
+    '<button onclick="window.host.closeExtensionPanel()" title="Close panel" ' +
+    'style="margin-left:auto;border:0;background:transparent;font-size:16px;cursor:pointer;padding:2px 6px">\u00d7</button></body>'));
+  panelDivider.webContents.loadURL('data:text/html,' + encodeURIComponent(
+    '<body style="margin:0;height:100vh;cursor:col-resize;background:transparent">' +
+    '<script>let drag=null;addEventListener("mousedown",e=>{drag=e.screenX});' +
+    'addEventListener("mousemove",e=>{if(drag!==null){window.host.resizeExtensionPanel(drag-e.screenX);drag=e.screenX}});' +
+    'addEventListener("mouseup",()=>drag=null)</script></body>'));
   view.webContents.setWindowOpenHandler(({ url: openUrl }) => {
     const winId = createWindow(holder, { url: openUrl });
     activateWindow(holder, winId);
-    closeExtensionPopup();
     return { action: 'deny' };
   });
   view.webContents.on('did-fail-load', (_e, code, description, failedUrl) => {
@@ -839,7 +867,6 @@ function openExtensionPopup(holder, pathOverride) {
       e.preventDefault();
       const winId = createWindow(holder, { url: navUrl });
       activateWindow(holder, winId);
-      closeExtensionPopup();
     }
   });
   view.webContents.loadURL(url);
@@ -968,7 +995,6 @@ function createWindow(holder, saved) {
   // follow. Mouse events only: page loads also emit focus events, and
   // those must not steal the focused holder.
   wc.on('before-mouse-event', (_e, mouse) => {
-    if (mouse.type === 'mouseDown' && extensionPopup) closeExtensionPopup();
     if (!startupComplete || mouse.type !== 'mouseDown') return;
     if (holder.activeWindowId !== winId) return;
     if (focusedHolderId !== holder.id) {
@@ -1015,7 +1041,6 @@ function handleShortcut(holder, winId, input) {
   if (input.type !== 'keyDown') return false;
   const mod = input.control || input.meta;
   const key = (input.key || '').toLowerCase();
-  if (key === 'escape' && extensionPopup) { closeExtensionPopup(); return true; }
   if (mod && key === 't') {
     const id = createWindow(holder);
     activateWindow(holder, id, { keepLayout: layout === 'grid' });
@@ -1095,7 +1120,6 @@ function activateWindow(holder, winId, { keepLayout = layout === 'grid' } = {}) 
   if (!holder || !holder.windows.has(winId)) return;
   const changed = holder.activeWindowId !== winId || focusedHolderId !== holder.id;
   holder.activeWindowId = winId;
-  if (extensionPopup && extensionPopup.holderId !== holder.id) closeExtensionPopup();
   focusedHolderId = holder.id;
   if (holder.isSupervisor) {
     supervisorVisible = true;
@@ -1196,7 +1220,10 @@ function relayout() {
   const { width, height } = win.getContentBounds();
   const top = toolbarHeight();
   toolbar.setBounds({ x: 0, y: 0, width, height: top });
-  const maxSupW = Math.max(SUPERVISOR_WIDTH_MIN, width - 360);
+  const panelW = extensionPopup
+    ? Math.min(Math.max(extensionPanelWidth, 300), Math.max(300, width - 520)) : 0;
+  const contentW = width - panelW;
+  const maxSupW = Math.max(SUPERVISOR_WIDTH_MIN, contentW - 360);
   const supW = supervisor && supervisorVisible
     ? Math.min(supervisorWidth, maxSupW) : 0;
   if (divider) {
@@ -1210,7 +1237,7 @@ function relayout() {
       if (active) w.view.setBounds({ x: 0, y: top, width: supW, height: height - top });
     }
   }
-  const area = { x: supW, y: top, width: width - supW, height: height - top };
+  const area = { x: supW, y: top, width: contentW - supW, height: height - top };
   const list = [...guests.entries()];
   for (const [, g] of list) {
     for (const [winId, w] of g.windows) {
@@ -1241,11 +1268,10 @@ function relayout() {
     }
   }
   if (extensionPopup) {
-    const holder = holderById(extensionPopup.holderId);
-    const popupW = Math.min(420, width - 16);
-    const popupH = Math.min(640, height - top - 16);
-    const x = holder?.isSupervisor ? 8 : Math.max(supW + 8, width - popupW - 8);
-    extensionPopup.view.setBounds({ x, y: top + 8, width: popupW, height: popupH });
+    const x = width - panelW;
+    extensionPopup.header.setBounds({ x, y: top, width: panelW, height: 36 });
+    extensionPopup.view.setBounds({ x, y: top + 36, width: panelW, height: height - top - 36 });
+    extensionPopup.divider.setBounds({ x: x - 3, y: top, width: 6, height: height - top });
   }
 }
 
@@ -1350,6 +1376,11 @@ app.whenReady().then(() => {
     relayout(); saveConfig(); sendState();
   });
   win.on('resize', relayout);
+  ipcMain.on('resize-extension-panel', (_e, delta) => {
+    extensionPanelWidth = Math.min(640, Math.max(300, extensionPanelWidth + delta));
+    relayout(); saveConfig();
+  });
+  ipcMain.on('close-extension-panel', () => closeExtensionPopup());
   ipcMain.on('resize-supervisor', (_e, delta) => {
     supervisorWidth = Math.min(SUPERVISOR_WIDTH_MAX,
       Math.max(SUPERVISOR_WIDTH_MIN, supervisorWidth + delta));
@@ -1391,7 +1422,6 @@ app.whenReady().then(() => {
   ipcMain.on('toggle-supervisor', () => {
     supervisorVisible = !supervisorVisible;
     if (!supervisorVisible) {
-      if (extensionPopup?.holderId === 'supervisor') closeExtensionPopup();
       if (focusedHolderId === 'supervisor' && activeGuestId) focusedHolderId = activeGuestId;
     }
     relayout(); saveConfig(); sendState();
