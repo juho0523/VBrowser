@@ -46,6 +46,15 @@ const customTabGroups = new Map(); // groupId -> {id,title,color,collapsed}
 const holderGroupMeta = new Map(); // holderId -> {color,collapsed}
 let nextCustomGroupId = 1000;
 const extensionSubscribers = new Map(); // holderId -> Set<sender>
+// Observability for the test-fix loop: what the extension actually asks
+// the host for, and what its service worker logs. Shown in Diagnostics
+// and echoed to the console with a [vb] prefix.
+const extensionApiLog = []; // {at, holderId, call, ok, error}
+const serviceWorkerLog = []; // {at, holderId, level, message, sourceUrl}
+function pushLog(list, entry) {
+  list.push(entry);
+  if (list.length > 300) list.splice(0, list.length - 300);
+}
 // Register the extension-API IPC handlers at module load, before app
 // ready: a persistent session can restore an extension service worker
 // during startup, and its first shim calls must not hit "No handler
@@ -55,7 +64,19 @@ ipcMain.on('vbrowser-extension-subscribe', (e, { holderId }) => {
   if (!extensionSubscribers.has(holderId)) extensionSubscribers.set(holderId, new Set());
   extensionSubscribers.get(holderId).add(e.sender);
 });
-ipcMain.handle('vbrowser-extension-api', (_e, payload) => handleExtensionApi(payload));
+ipcMain.handle('vbrowser-extension-api', async (_e, payload) => {
+  const call = `${payload?.api}.${payload?.method}`;
+  try {
+    const result = await handleExtensionApi(payload);
+    pushLog(extensionApiLog, { at: Date.now(), holderId: payload?.holderId, call, ok: true });
+    console.log(`[vb] ${payload?.holderId} ${call} ok`);
+    return result;
+  } catch (error) {
+    pushLog(extensionApiLog, { at: Date.now(), holderId: payload?.holderId, call, ok: false, error: error.message });
+    console.log(`[vb] ${payload?.holderId} ${call} FAILED: ${error.message}`);
+    throw error;
+  }
+});
 const contextMenuItems = new Map(); // holderId -> Map<itemId,item>
 const extensionAlarms = new Map(); // holderId -> Map<name,{name,scheduledTime,periodInMinutes,timer}>
 const sidePanelState = new Map(); // holderId -> {openPanelOnActionClick,path,enabled}
@@ -339,6 +360,19 @@ function setupSessionHandlers(holder) {
     'media', 'geolocation', 'pointerLock', 'persistent-storage', 'storage-access', 'local-fonts']);
   ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
   ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  // Surface the extension service worker's console: pairing failures and
+  // missing-API errors show up here first.
+  try {
+    ses.serviceWorkers.on('console-message', (_event, details) => {
+      const entry = {
+        at: Date.now(), holderId: holder.id, level: details.level,
+        message: String(details.message || '').slice(0, 500),
+        sourceUrl: details.sourceUrl || '',
+      };
+      pushLog(serviceWorkerLog, entry);
+      console.log(`[vb-sw ${holder.id}] ${entry.message}`);
+    });
+  } catch { /* serviceWorkers API unavailable */ }
 }
 
 async function handleExtensionApi({ holderId, extensionId, api, method, args }) {
@@ -663,6 +697,14 @@ async function loadExtensionIntoHolder(holder) {
     holder.extensionId = ext.id;
     holder.extensionError = false;
     holder.extensionStatus = `Extension loaded: ${ext.name} (${ext.version})`;
+    // Wake the extension service worker now: pairing/websocket setup
+    // usually happens there, and a dormant worker would never connect.
+    try {
+      await ses.serviceWorkers.startWorkerForScope(`chrome-extension://${ext.id}/`);
+      console.log(`[vb] ${holder.id} service worker started (${ext.id})`);
+    } catch (e) {
+      console.log(`[vb] ${holder.id} service worker start failed: ${e.message}`);
+    }
     sendState();
     return true;
   } catch (e) {
@@ -833,12 +875,29 @@ function writeDiagnosticReport() {
     lines.push(`  Status: ${holder.extensionStatus}`);
     lines.push(`  Extension API: ${holder.extensionsApi ? `active, ${tracked ?? '?'} tabs tracked` : `inactive${holder.extensionApiError ? ` (${holder.extensionApiError})` : ''}`}`);
     lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(holder).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
+    try {
+      const running = session.fromPartition(holder.partition).serviceWorkers.getAllRunning();
+      const workers = Object.values(running).map(w => w.scriptURL);
+      lines.push(`  Running service workers: ${workers.join('; ') || '(none)'}`);
+    } catch { lines.push('  Running service workers: (unavailable)'); }
     for (const [winId, w] of holder.windows) {
       const mark = winId === holder.activeWindowId ? ' (active)' : '';
       lines.push(`  - ${winId}${mark}: ${w.view.webContents.getTitle() || '(no title)'} · ${w.view.webContents.getURL()}`);
     }
     lines.push('');
   }
+  lines.push('Recent extension API calls through the host shims (newest last):');
+  for (const e of extensionApiLog.slice(-60)) {
+    lines.push(`  ${new Date(e.at).toISOString()} ${e.holderId} ${e.call} ${e.ok ? 'ok' : `FAILED: ${e.error}`}`);
+  }
+  if (!extensionApiLog.length) lines.push('  (none — the extension never called a shim API)');
+  lines.push('');
+  lines.push('Recent extension service-worker console messages (newest last):');
+  for (const e of serviceWorkerLog.slice(-60)) {
+    lines.push(`  ${new Date(e.at).toISOString()} ${e.holderId} level=${e.level} ${e.message} ${e.sourceUrl}`);
+  }
+  if (!serviceWorkerLog.length) lines.push('  (none)');
+  lines.push('');
   lines.push(`Auto-detected extension candidates (${candidates.length}):`);
   for (const c of candidates) {
     lines.push(`  - ${c.name} ${c.version} · ${c.browser}/${c.profile} · ${c.path}`);

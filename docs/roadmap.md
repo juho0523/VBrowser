@@ -4,6 +4,7 @@
 
 - v0.6: supervisor as a full browser group (own windows, focus-following address bar, draggable divider), compact toolbar, extension popup overlay, an extension API layer where the supervisor's extension sees all windows as tabs, and host shims for `sidePanel`/`tabGroups`/`debugger` plus stale-extension-path repair.
 - v0.6.1: register the extension-API IPC handlers at module load (a restored extension service worker could call the shims before the `whenReady` registration and hit "No handler registered"), with retry in the compatibility preload.
+- v0.6.2: observability for the test-fix loop — shim API calls and extension service-worker console messages are logged to the console (`[vb]` / `[vb-sw]`) and included in Diagnostics with running service workers; the host wakes the extension service worker after load so pairing setup runs.
 - The app runs on the user's PC and the real Muse extension panel opens in the supervisor. Next validation: whether that panel can see and operate VB windows through `chrome.tabs`, and whether the panel works inside VBs.
 
 ## Depending on validation
