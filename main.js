@@ -19,6 +19,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Surface native-messaging launch failures (the pairing channel): the API
+// layer logs them only through the `debug` package.
+process.env.DEBUG = [process.env.DEBUG, 'electron-chrome-extensions:nativeMessaging,electron-chrome-extensions:winreg']
+  .filter(Boolean).join(',');
 let ElectronChromeExtensions = null;
 try {
   ({ ElectronChromeExtensions } = require('electron-chrome-extensions'));
