@@ -43,12 +43,18 @@
     try { ipcRenderer.send('vbrowser-extension-subscribe', { holderId }); } catch { /* ignore */ }
   };
   subscribe();
-  for (const delay of [500, 1500, 3000]) setTimeout(subscribe, delay);
+  // The service-worker preload realm has no timers (setTimeout is
+  // undefined there; referencing it killed this preload on Windows and
+  // the shims never installed). Only schedule retries where timers exist.
+  const hasTimer = typeof setTimeout === 'function';
+  if (hasTimer) {
+    for (const delay of [500, 1500, 3000]) setTimeout(subscribe, delay);
+  }
 
   async function invokeWithRetry(payload) {
     let lastError = null;
     for (const delay of [0, 250, 750, 1500, 3000]) {
-      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (delay && hasTimer) await new Promise((resolve) => setTimeout(resolve, delay));
       try {
         return await ipcRenderer.invoke('vbrowser-extension-api', payload);
       } catch (error) {
