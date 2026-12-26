@@ -36,12 +36,33 @@
     if (!payload || payload.holderId !== holderId) return;
     dispatch(payload.api, payload.event, payload.args || []);
   });
-  try { ipcRenderer.send('vbrowser-extension-subscribe', { holderId }); } catch { /* ignore */ }
+  // The host registers its handlers at startup, but a restored service
+  // worker can still race it; subscribe a few times (idempotent host-side)
+  // and retry invokes that fail with "No handler registered".
+  const subscribe = () => {
+    try { ipcRenderer.send('vbrowser-extension-subscribe', { holderId }); } catch { /* ignore */ }
+  };
+  subscribe();
+  for (const delay of [500, 1500, 3000]) setTimeout(subscribe, delay);
+
+  async function invokeWithRetry(payload) {
+    let lastError = null;
+    for (const delay of [0, 250, 750, 1500, 3000]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      try {
+        return await ipcRenderer.invoke('vbrowser-extension-api', payload);
+      } catch (error) {
+        lastError = error;
+        if (!/No handler registered/.test(String(error && error.message || error))) throw error;
+      }
+    }
+    throw lastError;
+  }
 
   const bridge = {
     holderId,
     invoke: (extensionId, api, method, args) =>
-      ipcRenderer.invoke('vbrowser-extension-api', { holderId, extensionId, api, method, args }),
+      invokeWithRetry({ holderId, extensionId, api, method, args }),
     addListener: (api, event, cb) => {
       const key = api + '.' + event;
       if (!listeners.has(key)) listeners.set(key, new Set());

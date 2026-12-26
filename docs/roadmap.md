@@ -3,7 +3,8 @@
 ## Now: Electron prototype
 
 - v0.6: supervisor as a full browser group (own windows, focus-following address bar, draggable divider), compact toolbar, extension popup overlay, an extension API layer where the supervisor's extension sees all windows as tabs, and host shims for `sidePanel`/`tabGroups`/`debugger` plus stale-extension-path repair.
-- The app runs on the user's PC. Next validation: whether the Muse extension really works in the supervisor and inside VBs, including operating VB windows through `chrome.tabs`.
+- v0.6.1: register the extension-API IPC handlers at module load (a restored extension service worker could call the shims before the `whenReady` registration and hit "No handler registered"), with retry in the compatibility preload.
+- The app runs on the user's PC and the real Muse extension panel opens in the supervisor. Next validation: whether that panel can see and operate VB windows through `chrome.tabs`, and whether the panel works inside VBs.
 
 ## Depending on validation
 

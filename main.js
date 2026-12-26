@@ -46,6 +46,16 @@ const customTabGroups = new Map(); // groupId -> {id,title,color,collapsed}
 const holderGroupMeta = new Map(); // holderId -> {color,collapsed}
 let nextCustomGroupId = 1000;
 const extensionSubscribers = new Map(); // holderId -> Set<sender>
+// Register the extension-API IPC handlers at module load, before app
+// ready: a persistent session can restore an extension service worker
+// during startup, and its first shim calls must not hit "No handler
+// registered" (seen on Windows with v0.6, where registration waited for
+// the whenReady callback).
+ipcMain.on('vbrowser-extension-subscribe', (e, { holderId }) => {
+  if (!extensionSubscribers.has(holderId)) extensionSubscribers.set(holderId, new Set());
+  extensionSubscribers.get(holderId).add(e.sender);
+});
+ipcMain.handle('vbrowser-extension-api', (_e, payload) => handleExtensionApi(payload));
 const contextMenuItems = new Map(); // holderId -> Map<itemId,item>
 const extensionAlarms = new Map(); // holderId -> Map<name,{name,scheduledTime,periodInMinutes,timer}>
 const sidePanelState = new Map(); // holderId -> {openPanelOnActionClick,path,enabled}
@@ -1257,11 +1267,6 @@ app.whenReady().then(() => {
     relayout(); saveConfig(); sendState();
   });
   win.on('resize', relayout);
-  ipcMain.on('vbrowser-extension-subscribe', (e, { holderId }) => {
-    if (!extensionSubscribers.has(holderId)) extensionSubscribers.set(holderId, new Set());
-    extensionSubscribers.get(holderId).add(e.sender);
-  });
-  ipcMain.handle('vbrowser-extension-api', (_e, payload) => handleExtensionApi(payload));
   ipcMain.on('resize-supervisor', (_e, delta) => {
     supervisorWidth = Math.min(SUPERVISOR_WIDTH_MAX,
       Math.max(SUPERVISOR_WIDTH_MIN, supervisorWidth + delta));
