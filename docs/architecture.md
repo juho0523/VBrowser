@@ -28,7 +28,8 @@ Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the h
 
 - **`main.js`** — the host shell's main process. Owns every `WebContentsView` (supervisor, VB windows, toolbar), session partitions, extension detection/loading, layout, state persistence, and the diagnostic report.
 - **`toolbar.html`** — the compact host UI (3 rows): holder chips (Supervisor + VBs), window chips for the focused holder, and an address bar that follows the focused pane. The extension picker is a collapsible fourth row. It holds no state of its own; it renders what the main process sends.
-- **`preload.js`** — the narrow IPC bridge between the toolbar and the main process. Guest pages and the supervisor panel get no preload and no Node access.
+- **`preload.js`** — the narrow IPC bridge between the toolbar/divider and the main process. Guest pages get no preload and no Node access.
+- **`extension-compat-preload.js`** — a per-holder preload registered in extension contexts only (extension pages and service workers). It supplies Chrome APIs Electron and the API layer lack — `sidePanel`, `tabGroups`, `debugger`, `tabs.group/ungroup`, plus `contextMenus`/`alarms`/`webNavigation`/`notifications` fallbacks — by forwarding calls to the host, which enforces the same scope rule as tabs.
 
 ## Sessions and isolation
 
@@ -50,11 +51,11 @@ Current state (v0.5): control goes through the extension API layer (`electron-ch
 - Each holder gets an extension-API instance for its session. A VB's extension sees only that VB's windows as `chrome.tabs`; session isolation keeps VBs apart.
 - The supervisor's extension sees **every** window — supervisor and all VBs — as tabs. It can query them, activate one (`chrome.tabs.update({active: true})` focuses that holder/window), navigate, reload, and close them. `chrome.tabs.create` from the supervisor opens a window in the active VB; `chrome.windows.create` opens a new VB. Tab `groupId` identifies the holder (0 = supervisor, N = VB N).
 - Registering VB windows in the supervisor's tab store crosses sessions, which the library's public `addTab()` rejects; the host uses the library's internal store for that, so the library version is pinned (4.10.0).
-- Limits: APIs the layer and Electron do not implement (for example `chrome.sidePanel`, `chrome.scripting`) remain unavailable to extensions. The extension popup/side-panel page is opened by the host as an overlay instead. Whether the Muse extension works within these limits is the open validation item.
+- Current state (v0.6): `chrome.scripting` is native in Electron; `chrome.sidePanel`, `chrome.tabGroups`, and `chrome.debugger` are host shims (side panel opens as the host overlay, tab groups map to holders, debugger attaches through the host). APIs beyond that remain unavailable. Whether the Muse extension works within these limits is the open validation item.
 
 ## State and persistence
 
-Every holder's windows and last URLs, the supervisor's visibility, the focused holder, the layout mode, and the chosen extension path are saved to a config file and restored on restart. Session data itself persists through the `persist:` partitions.
+Every holder's windows and last URLs, the supervisor's visibility and width, the focused holder, the layout mode, and the chosen extension path are saved atomically to a config file and restored on restart. If Chrome updated the extension and the saved version folder is gone, the path is repaired from the scan by extension id. Session data itself persists through the `persist:` partitions.
 
 ## Technology choices
 

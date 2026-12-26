@@ -9,12 +9,13 @@ npm install
 npm start
 ```
 
-`npm install` is required after pulling v0.5: it brings Electron 44 and the `electron-chrome-extensions` API layer. Do not start with `--no-sandbox`; extension service-worker preloads (the API layer) require the sandbox.
+`npm install` was required after pulling v0.5 (Electron 44 and the `electron-chrome-extensions` API layer); v0.6 adds no new dependencies. Do not start with `--no-sandbox`; extension service-worker preloads (the API layer and the compatibility shims) require the sandbox, so without it `chrome.sidePanel` and friends will be missing in the service worker.
 
 ## Files
 
 - `main.js` — host shell main process: VB/window/supervisor management, extension detection and loading, diagnostic report.
 - `toolbar.html` — compact host UI at the top (holder row, window row, address bar, collapsible extension picker).
+- `extension-compat-preload.js` — template for the per-holder extension-context preload; the host generates a copy per holder under the app's userData folder.
 - `preload.js` — IPC bridge between the host UI and the main process.
 
 ## Workflow

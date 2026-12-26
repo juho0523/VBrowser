@@ -2,7 +2,7 @@
 
 ## Now: Electron prototype
 
-- v0.5: supervisor as a full browser group (own windows, focus-following address bar), compact toolbar, extension popup overlay, and an extension API layer where the supervisor's extension sees all windows as tabs.
+- v0.6: supervisor as a full browser group (own windows, focus-following address bar, draggable divider), compact toolbar, extension popup overlay, an extension API layer where the supervisor's extension sees all windows as tabs, and host shims for `sidePanel`/`tabGroups`/`debugger` plus stale-extension-path repair.
 - The app runs on the user's PC. Next validation: whether the Muse extension really works in the supervisor and inside VBs, including operating VB windows through `chrome.tabs`.
 
 ## Depending on validation

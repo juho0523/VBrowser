@@ -16,5 +16,8 @@ contextBridge.exposeInMainWorld('host', {
   rescanExtensions: () => ipcRenderer.send('rescan-extensions'),
   toggleExtensionPopup: () => ipcRenderer.send('toggle-extension-popup'),
   writeDiagnostic: () => ipcRenderer.send('write-diagnostic'),
+  renameGuest: (id, name) => ipcRenderer.send('rename-guest', id, name),
+  resizeSupervisor: (delta) => ipcRenderer.send('resize-supervisor', delta),
   onState: (callback) => ipcRenderer.on('state', (_e, state) => callback(state)),
+  onFocusAddress: (callback) => ipcRenderer.on('focus-address', () => callback()),
 });

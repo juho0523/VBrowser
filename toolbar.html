@@ -16,6 +16,9 @@
   .chips::-webkit-scrollbar { display: none; }
   .chip { display: flex; align-items: center; gap: 5px; max-width: 220px; }
   .chip.active { background: #4a5cff; border-color: #4a5cff; }
+  .chip.visible:not(.active) { border-color: #7a7a8c; box-shadow: inset 0 -2px 0 #7a7a8c; }
+  .chip .dot { width: 6px; height: 6px; border-radius: 50%; background: #35d07f; flex: none; }
+  .chip input.rename { background: #101016; color: #eee; border: 1px solid #4a5cff; border-radius: 4px; font-size: 12.5px; width: 110px; padding: 1px 4px; outline: none; }
   .chip.supervisor.active { background: #1f7a5c; border-color: #1f7a5c; }
   .chip.window.active { background: #6b4aff; border-color: #6b4aff; }
   .chip .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -26,6 +29,14 @@
   #detected { flex: 1; min-width: 0; }
   .spacer { flex: 1; min-width: 4px; }
   .status { font-size: 10.5px; color: #999; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42%; flex: none; }
+  .status.error { color: #ff8a8a; font-weight: 600; }
+  .status.notice { color: #8fd0ff; }
+  button.attention { border-color: #b3543f; color: #ffb59d; }
+  @media (max-width: 980px) { .status { display: none; } }
+  @media (max-width: 760px) {
+    #diagnostic, #supervisor-toggle { display: none; }
+    button, select { padding: 3px 6px; font-size: 12px; }
+  }
   #picker-row { display: none; }
   body.expanded #picker-row { display: flex; }
 </style>
@@ -72,8 +83,10 @@
   const layoutBtn = document.getElementById('layout');
   const pickerToggleBtn = document.getElementById('picker-toggle');
   const extensionPopupBtn = document.getElementById('extension-popup');
-  let lastCandidateKey = '';
+  let lastCandidateKey = null;
   let toolbarExpanded = false;
+  let lastAddressKey = '';
+  let renamingId = null;
 
   function renderCandidates(state) {
     const key = state.candidates.map((c) => c.path).join('|');
@@ -96,19 +109,50 @@
     }
     // Keep the user's pick across re-renders; default to the current
     // extension if it is among the candidates, else the first (Muse first).
-    if ([...detectedEl.options].some((o) => o.value === previous)) detectedEl.value = previous;
-    else if (state.extensionPath) detectedEl.value = state.extensionPath;
+    if ([...detectedEl.options].some((o) => o.value === previous && previous)) detectedEl.value = previous;
+    else if (state.extensionPath &&
+        [...detectedEl.options].some((o) => o.value === state.extensionPath)) {
+      detectedEl.value = state.extensionPath;
+    }
     loadDetectedBtn.disabled = !detectedEl.value;
   }
 
-  function chip(label, title, className, onSelect, onClose) {
+  function chip(label, title, className, onSelect, onClose, options = {}) {
     const el = document.createElement('button');
     el.className = 'chip ' + className;
     el.title = title;
-    const text = document.createElement('span');
-    text.className = 'label';
-    text.textContent = label;
-    el.appendChild(text);
+    if (options.dot) {
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.title = 'Currently shown';
+      el.appendChild(dot);
+    }
+    if (options.renameId && renamingId === options.renameId) {
+      const input = document.createElement('input');
+      input.className = 'rename';
+      input.value = options.renameValue || '';
+      input.onclick = (e) => e.stopPropagation();
+      input.onkeydown = (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          window.host.renameGuest(options.renameId, input.value);
+          renamingId = null;
+        }
+        if (e.key === 'Escape') { renamingId = null; render(lastState); }
+      };
+      input.onblur = () => { if (renamingId === options.renameId) { renamingId = null; render(lastState); } };
+      el.appendChild(input);
+      setTimeout(() => { input.focus(); input.select(); }, 0);
+    } else {
+      const text = document.createElement('span');
+      text.className = 'label';
+      text.textContent = label;
+      el.appendChild(text);
+      if (options.renameId) {
+        el.ondblclick = (e) => { e.preventDefault(); renamingId = options.renameId; render(lastState); };
+        el.title += ' · Double-click to rename';
+      }
+    }
     if (onClose) {
       const close = document.createElement('span');
       close.className = 'close';
@@ -119,8 +163,11 @@
     el.onclick = onSelect;
     return el;
   }
+  let lastState = null;
 
   function render(state) {
+    if (!state) return;
+    lastState = state;
     toolbarExpanded = state.toolbarExpanded;
     document.body.className = toolbarExpanded ? 'expanded' : '';
     pickerToggleBtn.className = toolbarExpanded ? 'toggled' : '';
@@ -135,12 +182,19 @@
     holderChipsEl.innerHTML = '';
     for (const holder of holders) {
       const isSupervisor = holder.id === 'supervisor';
+      const isVisible = isSupervisor
+        ? state.supervisorVisible
+        : (state.layout === 'grid' || holder.id === state.activeGuestId);
       holderChipsEl.appendChild(chip(
         `${holder.name} (${holder.windows.length})`,
         `${holder.partition} · ${holder.extensionStatus}`,
-        (isSupervisor ? 'supervisor ' : '') + (focused && holder.id === focused.id ? 'active' : ''),
+        (isSupervisor ? 'supervisor ' : '') +
+          (focused && holder.id === focused.id ? 'active ' : '') +
+          (isVisible ? 'visible' : ''),
         () => window.host.selectHolder(holder.id),
         isSupervisor ? null : () => window.host.closeGuest(holder.id),
+        { dot: isVisible && !(focused && holder.id === focused.id),
+          renameId: isSupervisor ? null : holder.id, renameValue: holder.name },
       ));
     }
 
@@ -162,18 +216,27 @@
 
     const activeWindow = focused?.windows.find((w) => w.id === focused.activeWindowId);
     if (focused && activeWindow) {
-      if (document.activeElement !== addressEl) addressEl.value = activeWindow.url;
+      const addressKey = focused.id + '/' + activeWindow.id;
+      // Switching holder/window always resyncs the address bar, even if
+      // it still has focus; typing in the same window is never overwritten.
+      if (addressKey !== lastAddressKey || document.activeElement !== addressEl) {
+        addressEl.value = activeWindow.url;
+      }
+      lastAddressKey = addressKey;
       addressEl.placeholder = `Address — ${focused.name}`;
       backBtn.disabled = !activeWindow.canGoBack;
       forwardBtn.disabled = !activeWindow.canGoForward;
       extensionPopupBtn.className =
-        state.extensionPopupHolderId === focused.id ? 'toggled' : '';
-      extensionPopupBtn.title =
-        `Open the extension popup in ${focused.name} · ${focused.extensionStatus}`;
-      statusEl.textContent =
-        `${focused.name} · ${focused.extensionStatus}` +
-        (state.diagnosticPath ? ` · Diagnostics saved: ${state.diagnosticPath}` : '');
-      statusEl.title = statusEl.textContent +
+        state.extensionPopupHolderId === focused.id ? 'toggled'
+        : (!focused.extensionLoaded ? 'attention' : '');
+      extensionPopupBtn.title = focused.extensionLoaded
+        ? `Open the extension popup in ${focused.name} · ${focused.extensionStatus}`
+        : `No extension loaded in ${focused.name} — click to choose one`;
+      statusEl.textContent = state.notice ||
+        `${focused.name} · ${focused.extensionStatus}`;
+      statusEl.className = 'status' +
+        (state.notice ? ' notice' : (focused.extensionError ? ' error' : ''));
+      statusEl.title = `${focused.name} · ${focused.extensionStatus}` +
         (state.extensionPath ? `\n${state.extensionPath}` : '');
     }
   }
@@ -196,7 +259,14 @@
   };
   detectedEl.onchange = () => { loadDetectedBtn.disabled = !detectedEl.value; };
   addressEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') window.host.navigate(addressEl.value);
+    if (e.key === 'Enter') { window.host.navigate(addressEl.value); addressEl.blur(); }
+    if (e.key === 'Escape') { lastAddressKey = ''; render(lastState); addressEl.blur(); }
+  });
+  window.host.onFocusAddress(() => { addressEl.focus(); addressEl.select(); });
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+      e.preventDefault(); addressEl.focus(); addressEl.select();
+    }
   });
 </script>
 </body>

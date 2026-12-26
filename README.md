@@ -41,7 +41,7 @@ Electron supports only part of the Chrome extension API, so the key validation i
 
 ## Status
 
-v0.5 (Electron prototype): the supervisor is a full browser group with its own windows, the toolbar is compact (3 rows, extension picker collapsible), the extension popup opens as an overlay, and an extension API layer (`electron-chrome-extensions`) gives the supervisor's extension every window as `chrome.tabs` while each VB's extension sees only its own. Whether the Muse extension itself works inside Electron guests is the open validation item. See [Requirements](docs/requirements.md) and [Roadmap](docs/roadmap.md).
+v0.6 (Electron prototype): the supervisor is a full browser group with its own windows and a draggable divider, the toolbar is compact (3 rows, extension picker collapsible), the extension popup opens as an overlay, and an extension API layer (`electron-chrome-extensions`) plus host compatibility shims (`chrome.sidePanel`, `chrome.tabGroups`, `chrome.debugger`, `chrome.tabs.group`) give the supervisor's extension every window as `chrome.tabs` while each VB's extension sees only its own. Stale extension paths left by Chrome updates are repaired automatically. Whether the Muse extension itself works inside Electron guests is the open validation item. See [Requirements](docs/requirements.md) and [Roadmap](docs/roadmap.md).
 
 ## Documentation
 

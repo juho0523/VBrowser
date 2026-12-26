@@ -13,7 +13,8 @@
 - [ ] Verify the Muse extension actually works inside an Electron guest (user PC test).
 - [x] Supervisor extension sees every window as `chrome.tabs` and can activate/navigate/close VB windows; VB extensions see only their own.
 - [ ] Verify the Muse extension itself operates VBs through that tab layer (user PC test).
-- [ ] Rename a VB, clone a VB, reset a session.
+- [x] Rename a VB (double-click its chip), resize the supervisor (drag the divider), keyboard shortcuts (Ctrl+T/W/L/Tab/R), page context menu, downloads.
+- [ ] Clone a VB, reset a session.
 
 ## Non-goals (for now)
 

@@ -14,7 +14,7 @@
 // tabs. Cross-session tab registration uses the library's internal store
 // because its public addTab() rejects tabs from another session; the
 // library version is pinned for that reason.
-const { app, BrowserWindow, WebContentsView, ipcMain, session, dialog } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, dialog, Menu, Notification, clipboard, shell } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -26,9 +26,11 @@ try {
 
 const TOOLBAR_HEIGHT = 108;          // compact: 3 rows
 const TOOLBAR_HEIGHT_EXPANDED = 144; // + extension picker row
-const SUPERVISOR_WIDTH = 380;
+const SUPERVISOR_WIDTH_DEFAULT = 380;
+const SUPERVISOR_WIDTH_MIN = 280;
+const SUPERVISOR_WIDTH_MAX = 760;
 const START_URL = 'https://muse.ai';
-let win = null, toolbar = null, activeGuestId = null, layout = 'single';
+let win = null, toolbar = null, divider = null, activeGuestId = null, layout = 'single';
 let focusedHolderId = 'supervisor';
 let toolbarExpanded = false;
 let nextGuestNumber = 1, extensionPath = null, extensionManifest = null;
@@ -37,6 +39,17 @@ let diagnosticPath = null;  // last report written, shown in the status line
 const guests = new Map();   // id -> VB holder
 let supervisor = null;      // holder with id 'supervisor'
 let supervisorVisible = true;
+let supervisorWidth = SUPERVISOR_WIDTH_DEFAULT;
+let notice = null; // transient host message shown in the status line
+const tabGroupOverrides = new Map(); // webContentsId -> groupId (tabs.group)
+const customTabGroups = new Map(); // groupId -> {id,title,color,collapsed}
+const holderGroupMeta = new Map(); // holderId -> {color,collapsed}
+let nextCustomGroupId = 1000;
+const extensionSubscribers = new Map(); // holderId -> Set<sender>
+const contextMenuItems = new Map(); // holderId -> Map<itemId,item>
+const extensionAlarms = new Map(); // holderId -> Map<name,{name,scheduledTime,periodInMinutes,timer}>
+const sidePanelState = new Map(); // holderId -> {openPanelOnActionClick,path,enabled}
+const debuggerAttachments = new Map(); // webContentsId -> {holderId,extensionId}
 let extensionPopup = null;  // { view, holderId }
 const closingWebContents = new Set();
 let suppressSelectCallback = false;
@@ -65,6 +78,10 @@ function loadConfig() {
     nextGuestNumber = c.nextGuestNumber || 1;
     if (typeof c.supervisorVisible === 'boolean') supervisorVisible = c.supervisorVisible;
     if (typeof c.toolbarExpanded === 'boolean') toolbarExpanded = c.toolbarExpanded;
+    if (c.layout === 'grid' || c.layout === 'single') layout = c.layout;
+    if (Number.isFinite(c.supervisorWidth)) {
+      supervisorWidth = Math.min(SUPERVISOR_WIDTH_MAX, Math.max(SUPERVISOR_WIDTH_MIN, c.supervisorWidth));
+    }
     if (c.focusedHolderId) focusedHolderId = c.focusedHolderId;
     return c;
   } catch { return {}; }
@@ -80,13 +97,20 @@ function serializeHolder(h) {
 function saveConfig() {
   try {
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-    fs.writeFileSync(configPath(), JSON.stringify({
+    const tmp = configPath() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({
       extensionPath, nextGuestNumber, supervisorVisible, toolbarExpanded,
+      supervisorWidth, layout,
       activeGuestId, focusedHolderId,
       supervisor: supervisor ? serializeHolder(supervisor) : null,
       guests: [...guests.values()].map(serializeHolder),
     }, null, 2));
+    fs.renameSync(tmp, configPath()); // atomic: a crash cannot corrupt config
   } catch { /* config is best-effort */ }
+}
+function setNotice(text) {
+  notice = text ? { text, at: Date.now() } : null;
+  sendState();
 }
 
 // ---------- extension discovery ----------
@@ -142,7 +166,8 @@ function scanInstalledExtensions() {
     try { profiles = fs.readdirSync(userData, { withFileTypes: true }); } catch { continue; }
     for (const profile of profiles) {
       if (!profile.isDirectory()) continue;
-      if (profile.name !== 'Default' && !/^Profile /.test(profile.name)) continue;
+      // Default, Profile N, Guest Profile, Person N, ...: any profile
+      // folder that actually contains an Extensions directory counts.
       const extensionsDir = path.join(userData, profile.name, 'Extensions');
       let ids = [];
       try { ids = fs.readdirSync(extensionsDir, { withFileTypes: true }); } catch { continue; }
@@ -165,19 +190,321 @@ function scanInstalledExtensions() {
           name: resolveName(extDir, manifest),
           version: manifest.version || versions[0].name,
           manifestVersion: manifest.manifest_version || null,
+          mtime: versions[0].mtime,
         });
       }
     }
   }
   // Muse first, then alphabetical: the experiment target should be one click.
   found.sort((a, b) =>
-    (/muse/i.test(b.name) - /muse/i.test(a.name)) || a.name.localeCompare(b.name));
-  candidates = found;
-  return found;
+    (/muse/i.test(b.name) - /muse/i.test(a.name)) ||
+    (b.mtime - a.mtime) || a.name.localeCompare(b.name));
+  const seen = new Set();
+  candidates = found.filter(c => !seen.has(c.path) && seen.add(c.path));
+  return candidates;
+}
+
+// A saved extension path goes stale when Chrome updates the extension
+// (the version folder changes). Repair it from the scan: same extension
+// id first, then a lone Muse candidate.
+function repairExtensionPath() {
+  if (!extensionPath) return false;
+  if (readManifest(extensionPath)) return false;
+  const parts = extensionPath.split(/[\\/]/);
+  const extIndex = parts.lastIndexOf('Extensions');
+  const savedId = extIndex >= 0 ? parts[extIndex + 1] : null;
+  const byId = savedId && candidates.find(c => c.id === savedId);
+  const muse = candidates.filter(c => /muse/i.test(c.name));
+  const replacement = byId || (muse.length === 1 ? muse[0] : null);
+  if (!replacement) return false;
+  extensionPath = replacement.path;
+  extensionManifest = readManifest(extensionPath);
+  saveConfig();
+  setNotice(`Extension path updated to ${replacement.name} ${replacement.version} (the saved folder was gone)`);
+  return true;
+}
+
+// Accept the extension folder itself, its parent id folder, or a folder
+// containing version subfolders; return the folder with manifest.json.
+function resolveExtensionDir(dir) {
+  if (!dir) return null;
+  if (readManifest(dir)) return dir;
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()); }
+  catch { return null; }
+  const withManifest = entries
+    .map(e => path.join(dir, e.name))
+    .filter(d => readManifest(d))
+    .sort((a, b) => {
+      try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
+    });
+  if (withManifest.length) return withManifest[0];
+  for (const entry of entries) {
+    const nested = resolveExtensionDir(path.join(dir, entry.name));
+    if (nested) return nested;
+  }
+  return null;
 }
 
 // ---------- extension API layer (chrome.tabs etc.) ----------
+
+// ---------- extension compatibility host (sidePanel/tabGroups/debugger) ----------
+// The compat preload forwards missing chrome.* APIs here. Scope rule:
+// a VB's extension reaches only its own windows; the supervisor's
+// extension reaches every window.
+function holderGroupId(holder) {
+  return holder.isSupervisor ? 0 : (Number(holder.id.replace('guest-', '')) || -1);
+}
+function visibleHoldersFor(holder) {
+  return holder.isSupervisor ? allHolders() : [holder];
+}
+function groupObject(holder) {
+  const meta = holderGroupMeta.get(holder.id) || {};
+  return {
+    id: holderGroupId(holder),
+    title: holder.name,
+    color: meta.color || (holder.isSupervisor ? 'green' : 'blue'),
+    collapsed: !!meta.collapsed,
+    windowId: win ? win.id : 0,
+  };
+}
+function allGroupsFor(holder) {
+  const groups = visibleHoldersFor(holder).map(groupObject);
+  if (holder.isSupervisor) groups.push(...customTabGroups.values());
+  return groups;
+}
+function findTabForExtension(holder, tabId) {
+  for (const h of visibleHoldersFor(holder)) {
+    for (const [winId, entry] of h.windows) {
+      if (entry.view.webContents.id === tabId) return { holder: h, winId, entry };
+    }
+  }
+  return null;
+}
+function emitExtensionEvent(holderId, api, event, args) {
+  const subs = extensionSubscribers.get(holderId);
+  if (!subs) return;
+  for (const sender of [...subs]) {
+    try {
+      if (sender.isDestroyed && sender.isDestroyed()) { subs.delete(sender); continue; }
+      sender.send('vbrowser-extension-event', { holderId, api, event, args });
+    } catch { subs.delete(sender); }
+  }
+}
+function registerCompatPreload(holder) {
+  if (holder.compatRegistered) return;
+  holder.compatRegistered = true;
+  try {
+    const template = fs.readFileSync(path.join(__dirname, 'extension-compat-preload.js'), 'utf8');
+    const dir = path.join(app.getPath('userData'), 'extension-compat');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${holder.id}.js`);
+    fs.writeFileSync(file, template.replaceAll('__VBROWSER_HOLDER_ID__', holder.id));
+    const ses = session.fromPartition(holder.partition);
+    if (ses.registerPreloadScript) {
+      ses.registerPreloadScript({ id: `vbrowser-compat-frame-${holder.id}`, type: 'frame', filePath: file });
+      ses.registerPreloadScript({ id: `vbrowser-compat-sw-${holder.id}`, type: 'service-worker', filePath: file });
+    }
+  } catch (e) {
+    holder.extensionApiError = `compat preload: ${e.message}`;
+  }
+}
+function setupSessionHandlers(holder) {
+  if (holder.sessionHandlersReady) return;
+  holder.sessionHandlersReady = true;
+  const ses = session.fromPartition(holder.partition);
+  ses.on('will-download', (_e, item) => {
+    const downloads = app.getPath('downloads');
+    let name = item.getFilename() || 'download';
+    let target = path.join(downloads, name);
+    const ext = path.extname(name), base = path.basename(name, ext);
+    for (let i = 1; fs.existsSync(target); i++) target = path.join(downloads, `${base} (${i})${ext}`);
+    item.setSavePath(target);
+    setNotice(`Downloading ${name}…`);
+    item.once('done', (_ev, state) => {
+      setNotice(state === 'completed' ? `Downloaded: ${target}` : `Download ${state}: ${name}`);
+    });
+  });
+  const allowed = new Set(['notifications', 'fullscreen', 'clipboard-read', 'clipboard-sanitized-write',
+    'media', 'geolocation', 'pointerLock', 'persistent-storage', 'storage-access', 'local-fonts']);
+  ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
+  ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+}
+
+async function handleExtensionApi({ holderId, extensionId, api, method, args }) {
+  const holder = holderById(holderId);
+  if (!holder) throw new Error(`Unknown holder ${holderId}`);
+  const a = args || [];
+  if (api === 'sidePanel') {
+    const state = sidePanelState.get(holderId) || { openPanelOnActionClick: false, path: null, enabled: true };
+    sidePanelState.set(holderId, state);
+    if (method === 'setPanelBehavior') { state.openPanelOnActionClick = !!a[0]?.openPanelOnActionClick; return null; }
+    if (method === 'getPanelBehavior') return { openPanelOnActionClick: state.openPanelOnActionClick };
+    if (method === 'setOptions') {
+      if (a[0]?.path !== undefined) state.path = a[0].path;
+      if (a[0]?.enabled !== undefined) state.enabled = a[0].enabled;
+      return null;
+    }
+    if (method === 'getOptions') return { path: state.path || extensionUiPath(extensionManifest), enabled: state.enabled };
+    if (method === 'open') { openExtensionPopup(holder, state.path); return null; }
+    if (method === 'close') { if (extensionPopup?.holderId === holderId) closeExtensionPopup(); return null; }
+  }
+  if (api === 'tabGroups') {
+    if (method === 'query') {
+      const q = a[0] || {};
+      return allGroupsFor(holder).filter(g =>
+        (q.title === undefined || g.title === q.title) &&
+        (q.color === undefined || g.color === q.color) &&
+        (q.collapsed === undefined || g.collapsed === q.collapsed) &&
+        (q.windowId === undefined || g.windowId === q.windowId));
+    }
+    const group = allGroupsFor(holder).find(g => g.id === a[0]);
+    if (!group) throw new Error(`No group with id: ${a[0]}`);
+    if (method === 'get') return group;
+    if (method === 'update') {
+      const props = a[1] || {};
+      const target = visibleHoldersFor(holder).find(h => holderGroupId(h) === a[0]);
+      if (target) {
+        const meta = holderGroupMeta.get(target.id) || {};
+        if (props.color) meta.color = props.color;
+        if (props.collapsed !== undefined) meta.collapsed = props.collapsed;
+        holderGroupMeta.set(target.id, meta);
+        if (props.title && !target.isSupervisor) { target.name = props.title; saveConfig(); }
+      } else if (customTabGroups.has(a[0])) {
+        Object.assign(customTabGroups.get(a[0]), props);
+      }
+      const updated = allGroupsFor(holder).find(g => g.id === a[0]);
+      emitExtensionEvent(holderId, 'tabGroups', 'onUpdated', [updated]);
+      sendState();
+      return updated;
+    }
+    if (method === 'move') return group; // one host window; groups do not move
+  }
+  if (api === 'tabs' && (method === 'group' || method === 'ungroup')) {
+    const tabIds = method === 'group'
+      ? (Array.isArray(a[0]?.tabIds) ? a[0].tabIds : [a[0]?.tabIds])
+      : (Array.isArray(a[0]) ? a[0] : [a[0]]);
+    if (method === 'ungroup') {
+      for (const id of tabIds) if (findTabForExtension(holder, id)) tabGroupOverrides.set(id, -1);
+      return null;
+    }
+    let groupId = a[0]?.groupId;
+    if (groupId === undefined || groupId === null || groupId < 0) {
+      groupId = nextCustomGroupId++;
+      const group = { id: groupId, title: '', color: 'grey', collapsed: false, windowId: win ? win.id : 0 };
+      customTabGroups.set(groupId, group);
+      emitExtensionEvent(holderId, 'tabGroups', 'onCreated', [group]);
+    }
+    for (const id of tabIds) if (findTabForExtension(holder, id)) tabGroupOverrides.set(id, groupId);
+    return groupId;
+  }
+  if (api === 'debugger') {
+    if (method === 'getTargets') {
+      return visibleHoldersFor(holder).flatMap(h =>
+        [...h.windows.values()].map(w => ({
+          id: String(w.view.webContents.id),
+          tabId: w.view.webContents.id,
+          type: 'page',
+          title: w.view.webContents.getTitle(),
+          url: w.view.webContents.getURL(),
+          attached: debuggerAttachments.has(w.view.webContents.id),
+        })));
+    }
+    const target = a[0] || {};
+    const tabId = target.tabId ?? (target.targetId ? Number(target.targetId) : null);
+    const loc = tabId !== null ? findTabForExtension(holder, tabId) : null;
+    if (!loc) throw new Error('Debugger target is outside this browser group');
+    const wc = loc.entry.view.webContents;
+    if (method === 'attach') {
+      if (!wc.debugger.isAttached()) {
+        wc.debugger.attach(a[1] || '1.3');
+        wc.debugger.on('message', (_e, msgMethod, params) => {
+          emitExtensionEvent(holderId, 'debugger', 'onEvent', [{ tabId }, msgMethod, params]);
+        });
+        wc.debugger.once('detach', (_e, reason) => {
+          debuggerAttachments.delete(tabId);
+          emitExtensionEvent(holderId, 'debugger', 'onDetach', [{ tabId }, reason]);
+        });
+      }
+      debuggerAttachments.set(tabId, { holderId, extensionId });
+      return null;
+    }
+    if (method === 'detach') {
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+      debuggerAttachments.delete(tabId);
+      return null;
+    }
+    if (method === 'sendCommand') {
+      if (!wc.debugger.isAttached()) throw new Error('Debugger is not attached to this tab');
+      return wc.debugger.sendCommand(a[1], a[2] || {});
+    }
+  }
+  if (api === 'contextMenus') {
+    if (!contextMenuItems.has(holderId)) contextMenuItems.set(holderId, new Map());
+    const items = contextMenuItems.get(holderId);
+    if (method === 'create') { const item = a[0] || {}; const id = item.id || `item-${items.size + 1}`; items.set(id, { ...item, id }); return id; }
+    if (method === 'update') { if (items.has(a[0])) Object.assign(items.get(a[0]), a[1] || {}); return null; }
+    if (method === 'remove') { items.delete(a[0]); return null; }
+    if (method === 'removeAll') { items.clear(); return null; }
+  }
+  if (api === 'alarms') {
+    if (!extensionAlarms.has(holderId)) extensionAlarms.set(holderId, new Map());
+    const alarms = extensionAlarms.get(holderId);
+    const pub = (al) => ({ name: al.name, scheduledTime: al.scheduledTime, periodInMinutes: al.periodInMinutes });
+    if (method === 'create') {
+      const name = typeof a[0] === 'string' ? a[0] : '';
+      const info = (typeof a[0] === 'object' ? a[0] : a[1]) || {};
+      const delay = info.when ? Math.max(0, info.when - Date.now())
+        : (info.delayInMinutes || info.periodInMinutes || 0) * 60000;
+      const alarm = { name, scheduledTime: Date.now() + delay, periodInMinutes: info.periodInMinutes };
+      const fire = () => {
+        emitExtensionEvent(holderId, 'alarms', 'onAlarm', [pub(alarm)]);
+        if (alarm.periodInMinutes) {
+          alarm.scheduledTime = Date.now() + alarm.periodInMinutes * 60000;
+          alarm.timer = setTimeout(fire, alarm.periodInMinutes * 60000);
+        } else alarms.delete(name);
+      };
+      if (alarms.get(name)?.timer) clearTimeout(alarms.get(name).timer);
+      alarm.timer = setTimeout(fire, delay);
+      alarms.set(name, alarm);
+      return null;
+    }
+    if (method === 'get') { const al = alarms.get(a[0] || ''); return al ? pub(al) : undefined; }
+    if (method === 'getAll') return [...alarms.values()].map(pub);
+    if (method === 'clear') { const al = alarms.get(a[0] || ''); if (al?.timer) clearTimeout(al.timer); return alarms.delete(a[0] || ''); }
+    if (method === 'clearAll') { for (const al of alarms.values()) if (al.timer) clearTimeout(al.timer); alarms.clear(); return true; }
+  }
+  if (api === 'webNavigation') {
+    if (method === 'getAllFrames') {
+      const loc = findTabForExtension(holder, a[0]?.tabId);
+      return loc ? [{ frameId: 0, parentFrameId: -1, url: loc.entry.view.webContents.getURL(), errorOccurred: false }] : [];
+    }
+    if (method === 'getFrame') {
+      const loc = findTabForExtension(holder, a[0]?.tabId);
+      return loc ? { frameId: 0, parentFrameId: -1, url: loc.entry.view.webContents.getURL(), errorOccurred: false } : null;
+    }
+  }
+  if (api === 'notifications') {
+    if (method === 'create') {
+      const id = typeof a[0] === 'string' ? a[0] : `notification-${Date.now()}`;
+      const options = (typeof a[0] === 'object' ? a[0] : a[1]) || {};
+      if (Notification.isSupported()) {
+        const n = new Notification({ title: options.title || 'VBrowser', body: options.message || '' });
+        n.on('click', () => emitExtensionEvent(holderId, 'notifications', 'onClicked', [id]));
+        n.show();
+      }
+      return id;
+    }
+    if (method === 'getAll') return {};
+    if (method === 'getPermissionLevel') return 'granted';
+    if (method === 'clear' || method === 'update') return true;
+  }
+  throw new Error(`Unsupported extension API: ${api}.${method}`);
+}
+
 function setupExtensionApi(holder) {
+  registerCompatPreload(holder);
+  setupSessionHandlers(holder);
   if (!ElectronChromeExtensions || holder.extensionsApi) return;
   try {
     holder.extensionsApi = new ElectronChromeExtensions({
@@ -189,9 +516,15 @@ function setupExtensionApi(holder) {
         const target = holder.isSupervisor
           ? (guests.get(activeGuestId) || holder)
           : holder;
+        const prevFocused = focusedHolderId;
+        const prevActive = target.activeWindowId;
         const winId = createWindow(target, { url: details.url || null });
         if (details.active === false) {
-          // Keep focus where it was; the new window exists in the background.
+          // Background tab: keep the previous active window and focus,
+          // even if the API layer tries to select the new tab.
+          if (prevActive && target.windows.has(prevActive)) target.activeWindowId = prevActive;
+          focusedHolderId = prevFocused;
+          relayout(); saveConfig(); sendState();
         } else {
           activateWindow(target, winId);
         }
@@ -221,12 +554,9 @@ function setupExtensionApi(holder) {
       createWindow: async (details) => {
         const url = Array.isArray(details.url) ? details.url[0] : details.url;
         if (holder.isSupervisor) {
-          const id = await createGuest();
+          const id = await createGuest(null, true, url || null);
           const guest = guests.get(id);
-          if (url && guest) {
-            const winId = createWindow(guest, { url });
-            activateWindow(guest, winId);
-          }
+          if (guest?.activeWindowId) activateWindow(guest, guest.activeWindowId);
         } else {
           const winId = createWindow(holder, { url: url || null });
           activateWindow(holder, winId);
@@ -238,9 +568,9 @@ function setupExtensionApi(holder) {
       assignTabDetails: (details, tab) => {
         const loc = findWindowByWebContents(tab);
         if (loc) {
-          details.groupId = loc.holder.isSupervisor
-            ? 0
-            : (Number(loc.holder.id.replace('guest-', '')) || -1);
+          details.groupId = tabGroupOverrides.has(tab.id)
+            ? tabGroupOverrides.get(tab.id)
+            : holderGroupId(loc.holder);
         }
       },
     });
@@ -296,37 +626,64 @@ function readManifest(dir) {
 
 async function loadExtensionIntoHolder(holder) {
   setupExtensionApi(holder);
-  if (!extensionPath) { holder.extensionStatus = 'No extension selected'; holder.extensionId = null; sendState(); return; }
+  if (!extensionPath) {
+    holder.extensionStatus = 'No extension selected';
+    holder.extensionError = true;
+    holder.extensionId = null;
+    sendState();
+    return false;
+  }
   try {
     const ses = session.fromPartition(holder.partition);
     const api = ses.extensions || ses;
-    // Re-loading the same extension throws; drop the previous copy first.
-    const existing = (api.getAllExtensions ? api.getAllExtensions() : [])
-      .find(e => e.path === extensionPath);
-    if (existing && api.removeExtension) api.removeExtension(existing.id);
+    // Drop every previously host-loaded copy first, so switching
+    // extensions never leaves the old one running beside the new one.
+    if (api.getAllExtensions && api.removeExtension) {
+      for (const e of api.getAllExtensions()) {
+        try { api.removeExtension(e.id); } catch { /* already gone */ }
+      }
+    }
     const loader = api.loadExtension && api.loadExtension.bind(api);
     if (!loader) throw new Error('Extension loading API unavailable');
-    const ext = await loader(extensionPath, { allowFileAccess: true });
+    const ext = await Promise.race([
+      loader(extensionPath, { allowFileAccess: true }),
+      new Promise((_, reject) => setTimeout(
+        () => reject(new Error('timed out after 15s')), 15000)),
+    ]);
     holder.extensionId = ext.id;
+    holder.extensionError = false;
     holder.extensionStatus = `Extension loaded: ${ext.name} (${ext.version})`;
+    sendState();
+    return true;
   } catch (e) {
     holder.extensionId = null;
+    holder.extensionError = true;
     holder.extensionStatus = `Extension failed: ${e.message}`;
+    sendState();
+    return false;
   }
-  sendState();
 }
 
 async function applyExtensionEverywhere(reloadPages) {
   extensionManifest = readManifest(extensionPath);
   saveConfig();
+  let ok = true;
   for (const holder of allHolders()) {
     holder.extensionStatus = 'Loading extension…';
-    await loadExtensionIntoHolder(holder);
+    holder.extensionError = false;
+    ok = (await loadExtensionIntoHolder(holder)) && ok;
     if (reloadPages) {
       for (const w of holder.windows.values()) w.view.webContents.reload();
     }
   }
+  if (!ok) {
+    // Make the failure impossible to miss: open the picker where the
+    // user can pick another extension or save diagnostics.
+    toolbarExpanded = true;
+    relayout(); saveConfig();
+  }
   sendState();
+  return ok;
 }
 
 // The extension's own page: action popup first, then side panel, then options.
@@ -348,27 +705,34 @@ function extensionUiUrl(holder) {
     sendState();
     return null;
   }
-  return `chrome-extension://${holder.extensionId}/${uiPath}`;
+  return `chrome-extension://${holder.extensionId}/${String(uiPath).replace(/^\/+/, '')}`;
 }
 
 // Chrome-style extension popup: an overlay anchored to the focused pane,
 // instead of replacing the page underneath.
 function closeExtensionPopup() {
   if (!extensionPopup) return;
+  const holderId = extensionPopup.holderId;
   win.contentView.removeChildView(extensionPopup.view);
   extensionPopup.view.webContents.close();
   extensionPopup = null;
+  emitExtensionEvent(holderId, 'sidePanel', 'onClosed', [{ windowId: win ? win.id : 0 }]);
   sendState();
 }
 
-function toggleExtensionPopup(holder) {
-  if (extensionPopup && extensionPopup.holderId === holder.id) {
-    closeExtensionPopup();
-    return;
-  }
+function openExtensionPopup(holder, pathOverride) {
   closeExtensionPopup();
-  const url = extensionUiUrl(holder);
-  if (!url) return;
+  let url = null;
+  if (pathOverride && holder.extensionId) {
+    url = `chrome-extension://${holder.extensionId}/${String(pathOverride).replace(/^\/+/, '')}`;
+  } else {
+    url = extensionUiUrl(holder);
+  }
+  if (!url) {
+    toolbarExpanded = true;
+    relayout(); saveConfig(); sendState();
+    return false;
+  }
   const view = new WebContentsView({ webPreferences: {
     session: session.fromPartition(holder.partition),
     contextIsolation: true, nodeIntegration: false, sandbox: true,
@@ -384,9 +748,43 @@ function toggleExtensionPopup(holder) {
     closeExtensionPopup();
     return { action: 'deny' };
   });
+  view.webContents.on('did-fail-load', (_e, code, description, failedUrl) => {
+    if (code === -3) return; // aborted by a newer navigation
+    holder.extensionStatus = `Extension UI failed to load: ${description} (${failedUrl})`;
+    holder.extensionError = true;
+    closeExtensionPopup();
+    toolbarExpanded = true;
+    relayout(); saveConfig(); sendState();
+  });
+  view.webContents.on('will-navigate', (e, navUrl) => {
+    // Links out of the extension UI open as a window in the same holder,
+    // like Chrome; navigation inside the extension stays in the popup.
+    if (/^https?:\/\//i.test(navUrl)) {
+      e.preventDefault();
+      const winId = createWindow(holder, { url: navUrl });
+      activateWindow(holder, winId);
+      closeExtensionPopup();
+    }
+  });
   view.webContents.loadURL(url);
   relayout(); sendState();
   view.webContents.focus();
+  emitExtensionEvent(holder.id, 'sidePanel', 'onOpened', [{ windowId: win ? win.id : 0 }]);
+  return true;
+}
+
+function toggleExtensionPopup(holder) {
+  if (extensionPopup && extensionPopup.holderId === holder.id) {
+    closeExtensionPopup();
+    return;
+  }
+  if (!holder.extensionId) {
+    // Nothing loaded: take the user to the picker instead of failing quietly.
+    toolbarExpanded = true;
+    relayout(); saveConfig(); sendState();
+    return;
+  }
+  openExtensionPopup(holder);
 }
 
 // ---------- diagnostics ----------
@@ -403,6 +801,8 @@ function writeDiagnosticReport() {
   lines.push(`Platform: ${process.platform} ${os.release()} (${os.arch()})`);
   lines.push(`Electron: ${process.versions.electron} / Chrome: ${process.versions.chrome} / Node: ${process.versions.node}`);
   lines.push(`Extension API layer: ${ElectronChromeExtensions ? 'electron-chrome-extensions loaded' : 'unavailable'}`);
+  lines.push('Compatibility shims: sidePanel, tabGroups, debugger, tabs.group/ungroup (host IPC)');
+  lines.push(`Layout: ${layout} · Supervisor width: ${supervisorWidth} · Focused: ${focusedHolderId} · Active VB: ${activeGuestId}`);
   lines.push('');
   lines.push(`Selected extension path: ${extensionPath || '(none)'}`);
   if (extensionManifest) {
@@ -444,7 +844,7 @@ function writeDiagnosticReport() {
 function makeHolder({ id, name, partition, isSupervisor = false, saved }) {
   return {
     id, name, partition, isSupervisor,
-    extensionStatus: 'Checking extension…', extensionId: null,
+    extensionStatus: 'Checking extension…', extensionError: false, extensionId: null,
     extensionsApi: null, extensionApiError: null,
     windows: new Map(), activeWindowId: null,
     nextWindowNumber: saved?.nextWindowNumber || 1,
@@ -475,12 +875,24 @@ function createWindow(holder, saved) {
   // follow. Mouse events only: page loads also emit focus events, and
   // those must not steal the focused holder.
   wc.on('before-mouse-event', (_e, mouse) => {
+    if (mouse.type === 'mouseDown' && extensionPopup) closeExtensionPopup();
     if (!startupComplete || mouse.type !== 'mouseDown') return;
     if (holder.activeWindowId !== winId) return;
     if (focusedHolderId !== holder.id) {
       activateWindow(holder, winId, { keepLayout: layout === 'grid' });
     }
   });
+  wc.on('before-input-event', (e, input) => {
+    if (handleShortcut(holder, winId, input)) e.preventDefault();
+  });
+  wc.on('context-menu', (_e, params) => showContextMenu(holder, winId, params));
+  const navEvent = (event) => () => emitExtensionEvent(holder.id, 'webNavigation', event, [{
+    tabId: wc.id, frameId: 0, parentFrameId: -1, url: wc.getURL(), timeStamp: Date.now(),
+  }]);
+  wc.on('did-start-navigation', navEvent('onBeforeNavigate'));
+  wc.on('did-navigate', navEvent('onCommitted'));
+  wc.on('dom-ready', navEvent('onDOMContentLoaded'));
+  wc.on('did-finish-load', navEvent('onCompleted'));
   wc.once('destroyed', () => closingWebContents.delete(wc));
   // window.open / target=_blank opens a new window inside the same holder,
   // sharing its session instead of escaping to another session. This applies
@@ -497,10 +909,100 @@ function createWindow(holder, saved) {
   return winId;
 }
 
-function activateWindow(holder, winId, { keepLayout = false } = {}) {
+function cycleWindow(holder, delta) {
+  const ids = [...holder.windows.keys()];
+  if (!ids.length) return;
+  const index = ids.indexOf(holder.activeWindowId);
+  const next = ids[(index + delta + ids.length) % ids.length];
+  activateWindow(holder, next, { keepLayout: layout === 'grid' });
+  holder.windows.get(next)?.view.webContents.focus();
+}
+
+function handleShortcut(holder, winId, input) {
+  if (input.type !== 'keyDown') return false;
+  const mod = input.control || input.meta;
+  const key = (input.key || '').toLowerCase();
+  if (key === 'escape' && extensionPopup) { closeExtensionPopup(); return true; }
+  if (mod && key === 't') {
+    const id = createWindow(holder);
+    activateWindow(holder, id, { keepLayout: layout === 'grid' });
+    holder.windows.get(id)?.view.webContents.focus();
+    return true;
+  }
+  if (mod && key === 'w') { closeWindow(holder.id, holder.activeWindowId); return true; }
+  if (mod && key === 'l') {
+    toolbar?.webContents.focus();
+    toolbar?.webContents.send('focus-address');
+    return true;
+  }
+  if (mod && key === 'tab') { cycleWindow(holder, input.shift ? -1 : 1); return true; }
+  if ((mod && key === 'r') || key === 'f5') {
+    holder.windows.get(holder.activeWindowId)?.view.webContents.reload();
+    return true;
+  }
+  if (input.alt && key === 'arrowleft') {
+    holder.windows.get(holder.activeWindowId)?.view.webContents.navigationHistory?.goBack();
+    return true;
+  }
+  if (input.alt && key === 'arrowright') {
+    holder.windows.get(holder.activeWindowId)?.view.webContents.navigationHistory?.goForward();
+    return true;
+  }
+  return false;
+}
+
+function showContextMenu(holder, winId, params) {
+  const wc = holder.windows.get(winId)?.view.webContents;
+  if (!wc) return;
+  const template = [];
+  if (params.linkURL) {
+    template.push(
+      { label: 'Open link in new window', click: () => {
+        const id = createWindow(holder, { url: params.linkURL });
+        activateWindow(holder, id, { keepLayout: layout === 'grid' });
+      } },
+      { label: 'Copy link address', click: () => clipboard.writeText(params.linkURL) },
+      { type: 'separator' },
+    );
+  }
+  if (params.selectionText) {
+    template.push({ label: 'Copy', role: 'copy' }, { type: 'separator' });
+  }
+  if (params.isEditable) {
+    template.push({ label: 'Cut', role: 'cut' }, { label: 'Copy', role: 'copy' },
+      { label: 'Paste', role: 'paste' }, { type: 'separator' });
+  }
+  const extItems = [...(contextMenuItems.get(holder.id)?.values() || [])]
+    .filter(item => !item.contexts || item.contexts.includes('all') ||
+      (params.selectionText && item.contexts.includes('selection')) ||
+      (params.linkURL && item.contexts.includes('link')) ||
+      item.contexts.includes('page'));
+  for (const item of extItems) {
+    template.push({ label: item.title || item.id, click: () => {
+      emitExtensionEvent(holder.id, 'contextMenus', 'onClicked', [
+        { menuItemId: item.id, selectionText: params.selectionText || undefined,
+          linkUrl: params.linkURL || undefined, pageUrl: params.pageURL },
+        { id: wc.id, url: wc.getURL(), title: wc.getTitle(), windowId: win ? win.id : 0,
+          groupId: holderGroupId(holder), active: true },
+      ]);
+    } });
+  }
+  if (extItems.length) template.push({ type: 'separator' });
+  template.push(
+    { label: 'Back', enabled: wc.navigationHistory?.canGoBack(), click: () => wc.navigationHistory?.goBack() },
+    { label: 'Forward', enabled: wc.navigationHistory?.canGoForward(), click: () => wc.navigationHistory?.goForward() },
+    { label: 'Reload', click: () => wc.reload() },
+    { type: 'separator' },
+    { label: 'Inspect element', click: () => wc.inspectElement(params.x, params.y) },
+  );
+  Menu.buildFromTemplate(template).popup({ window: win });
+}
+
+function activateWindow(holder, winId, { keepLayout = layout === 'grid' } = {}) {
   if (!holder || !holder.windows.has(winId)) return;
   const changed = holder.activeWindowId !== winId || focusedHolderId !== holder.id;
   holder.activeWindowId = winId;
+  if (extensionPopup && extensionPopup.holderId !== holder.id) closeExtensionPopup();
   focusedHolderId = holder.id;
   if (holder.isSupervisor) {
     supervisorVisible = true;
@@ -529,6 +1031,7 @@ function closeWindow(holderId, winId) {
     }
   }
   relayout(); saveConfig(); sendState();
+  holder.windows.get(holder.activeWindowId)?.view.webContents.focus();
 }
 
 async function restoreWindows(holder, saved, fallbackUrl) {
@@ -553,7 +1056,7 @@ async function createSupervisor(saved, legacyUrl) {
   relayout(); saveConfig(); sendState();
 }
 
-async function createGuest(saved, activate = true) {
+async function createGuest(saved, activate = true, initialUrl = null) {
   const number = saved ? Number(saved.id.replace('guest-', '')) : nextGuestNumber++;
   const id = saved?.id || `guest-${number}`;
   if (guests.has(id)) return id;
@@ -567,7 +1070,7 @@ async function createGuest(saved, activate = true) {
   setupExtensionApi(guest);
   relayout(); saveConfig(); sendState();
   await loadExtensionIntoHolder(guest);
-  await restoreWindows(guest, saved, null);
+  await restoreWindows(guest, saved, initialUrl);
   relayout(); saveConfig(); sendState();
   return id;
 }
@@ -575,6 +1078,7 @@ async function createGuest(saved, activate = true) {
 function closeGuest(id) {
   const guest = guests.get(id);
   if (!guest) return;
+  if (extensionPopup?.holderId === id) closeExtensionPopup();
   for (const entry of guest.windows.values()) {
     closingWebContents.add(entry.view.webContents);
     unregisterTab(entry);
@@ -583,8 +1087,14 @@ function closeGuest(id) {
   }
   guests.delete(id);
   if (activeGuestId === id) activeGuestId = guests.keys().next().value ?? null;
-  if (focusedHolderId === id) focusedHolderId = 'supervisor';
+  if (focusedHolderId === id) {
+    // Focus the remaining work area; only fall back to the supervisor
+    // when no VB remains (and make sure it is visible then).
+    if (activeGuestId) focusedHolderId = activeGuestId;
+    else { focusedHolderId = 'supervisor'; supervisorVisible = true; }
+  }
   relayout(); saveConfig(); sendState();
+  focusedHolder()?.windows.get(focusedHolder().activeWindowId)?.view.webContents.focus();
 }
 
 // ---------- layout / state ----------
@@ -593,7 +1103,13 @@ function relayout() {
   const { width, height } = win.getContentBounds();
   const top = toolbarHeight();
   toolbar.setBounds({ x: 0, y: 0, width, height: top });
-  const supW = supervisor && supervisorVisible ? SUPERVISOR_WIDTH : 0;
+  const maxSupW = Math.max(SUPERVISOR_WIDTH_MIN, width - 360);
+  const supW = supervisor && supervisorVisible
+    ? Math.min(supervisorWidth, maxSupW) : 0;
+  if (divider) {
+    divider.setVisible(supW > 0);
+    if (supW > 0) divider.setBounds({ x: supW - 3, y: top, width: 6, height: height - top });
+  }
   if (supervisor) {
     for (const [winId, w] of supervisor.windows) {
       const active = supervisorVisible && winId === supervisor.activeWindowId;
@@ -635,7 +1151,7 @@ function relayout() {
     const holder = holderById(extensionPopup.holderId);
     const popupW = Math.min(420, width - 16);
     const popupH = Math.min(640, height - top - 16);
-    const x = holder?.isSupervisor ? 8 : Math.max(8, width - popupW - 8);
+    const x = holder?.isSupervisor ? 8 : Math.max(supW + 8, width - popupW - 8);
     extensionPopup.view.setBounds({ x, y: top + 8, width: popupW, height: popupH });
   }
 }
@@ -652,6 +1168,8 @@ function holderState(h) {
   return {
     id: h.id, name: h.name, partition: h.partition,
     extensionStatus: h.extensionStatus,
+    extensionError: !!h.extensionError,
+    extensionLoaded: !!h.extensionId,
     activeWindowId: h.activeWindowId,
     windows: [...h.windows.entries()].map(([winId, w]) => ({
       id: winId,
@@ -666,7 +1184,8 @@ function sendState() {
   if (!toolbar || toolbar.webContents.isDestroyed()) return;
   toolbar.webContents.send('state', {
     layout, activeGuestId, focusedHolderId, extensionPath, diagnosticPath,
-    supervisorVisible, toolbarExpanded,
+    supervisorVisible, toolbarExpanded, supervisorWidth,
+    notice: notice && Date.now() - notice.at < 12000 ? notice.text : null,
     extensionPopupHolderId: extensionPopup?.holderId || null,
     supervisor: supervisor ? holderState(supervisor) : null,
     candidates: candidates.map(c => ({
@@ -683,8 +1202,13 @@ function focusedWindowContents() {
 function normalizeUrl(input) {
   const text = input.trim();
   if (!text) return null;
-  if (/^(https?|chrome-extension):\/\//i.test(text)) return text;
-  if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(text)) return `https://${text}`;
+  if (/^(https?|chrome-extension|file):\/\//i.test(text)) return text;
+  if (/^(about:blank|about:srcdoc)$/i.test(text)) return text.toLowerCase();
+  // localhost, IPs, and host:port are addresses, not searches.
+  if (/^(localhost|\d{1,3}(\.\d{1,3}){3}|\[[0-9a-f:]+\])(:\d+)?(\/\S*)?$/i.test(text)) {
+    return `http://${text}`;
+  }
+  if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]\S*)?$/.test(text)) return `https://${text}`;
   return `https://www.google.com/search?q=${encodeURIComponent(text)}`;
 }
 
@@ -692,14 +1216,24 @@ function normalizeUrl(input) {
 app.whenReady().then(() => {
   const config = loadConfig();
   const savedGuests = Array.isArray(config.guests) ? config.guests : [];
-  extensionManifest = readManifest(extensionPath);
   scanInstalledExtensions();
+  repairExtensionPath();
+  extensionManifest = readManifest(extensionPath);
   win = new BrowserWindow({ width: 1600, height: 950, title: 'VBrowser' });
   toolbar = new WebContentsView({ webPreferences: {
     preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
   }});
   win.contentView.addChildView(toolbar);
   toolbar.webContents.loadFile(path.join(__dirname, 'toolbar.html'));
+  divider = new WebContentsView({ webPreferences: {
+    preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
+  }});
+  win.contentView.addChildView(divider);
+  divider.webContents.loadURL('data:text/html,' + encodeURIComponent(
+    '<body style="margin:0;height:100vh;cursor:col-resize;background:transparent">' +
+    '<script>let drag=null;addEventListener("mousedown",e=>{drag=e.screenX});' +
+    'addEventListener("mousemove",e=>{if(drag!==null){window.host.resizeSupervisor(e.screenX-drag);drag=e.screenX}});' +
+    'addEventListener("mouseup",()=>drag=null)</script></body>'));
   toolbar.webContents.on('did-finish-load', async () => {
     await createSupervisor(config.supervisor || null, config.supervisorUrl || null);
     if (savedGuests.length) {
@@ -723,6 +1257,21 @@ app.whenReady().then(() => {
     relayout(); saveConfig(); sendState();
   });
   win.on('resize', relayout);
+  ipcMain.on('vbrowser-extension-subscribe', (e, { holderId }) => {
+    if (!extensionSubscribers.has(holderId)) extensionSubscribers.set(holderId, new Set());
+    extensionSubscribers.get(holderId).add(e.sender);
+  });
+  ipcMain.handle('vbrowser-extension-api', (_e, payload) => handleExtensionApi(payload));
+  ipcMain.on('resize-supervisor', (_e, delta) => {
+    supervisorWidth = Math.min(SUPERVISOR_WIDTH_MAX,
+      Math.max(SUPERVISOR_WIDTH_MIN, supervisorWidth + delta));
+    relayout(); saveConfig(); sendState();
+  });
+  ipcMain.on('rename-guest', (_e, id, name) => {
+    const guest = guests.get(id);
+    const clean = String(name || '').trim().slice(0, 60);
+    if (guest && clean) { guest.name = clean; saveConfig(); sendState(); }
+  });
   ipcMain.on('add-guest', async () => {
     const id = await createGuest();
     const guest = guests.get(id);
@@ -731,27 +1280,38 @@ app.whenReady().then(() => {
   ipcMain.on('close-guest', (_e, id) => closeGuest(id));
   ipcMain.on('select-holder', (_e, id) => {
     const holder = holderById(id);
-    if (holder?.activeWindowId) activateWindow(holder, holder.activeWindowId);
+    if (holder?.activeWindowId) {
+      activateWindow(holder, holder.activeWindowId, { keepLayout: layout === 'grid' });
+      holder.windows.get(holder.activeWindowId)?.view.webContents.focus();
+    }
   });
   ipcMain.on('add-window', () => {
     const holder = focusedHolder();
     if (!holder) return;
     const winId = createWindow(holder);
-    activateWindow(holder, winId);
+    activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+    holder.windows.get(winId)?.view.webContents.focus();
   });
   ipcMain.on('close-window', (_e, winId) => closeWindow(focusedHolderId, winId));
   ipcMain.on('select-window', (_e, winId) => {
     const holder = focusedHolder();
-    if (holder) activateWindow(holder, winId);
+    if (holder) {
+      activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+      holder.windows.get(winId)?.view.webContents.focus();
+    }
   });
   ipcMain.on('toggle-supervisor', () => {
     supervisorVisible = !supervisorVisible;
-    if (!supervisorVisible && focusedHolderId === 'supervisor' && activeGuestId) {
-      focusedHolderId = activeGuestId;
+    if (!supervisorVisible) {
+      if (extensionPopup?.holderId === 'supervisor') closeExtensionPopup();
+      if (focusedHolderId === 'supervisor' && activeGuestId) focusedHolderId = activeGuestId;
     }
     relayout(); saveConfig(); sendState();
   });
-  ipcMain.on('toggle-layout', () => { layout = layout === 'single' ? 'grid' : 'single'; relayout(); sendState(); });
+  ipcMain.on('toggle-layout', () => {
+    layout = layout === 'single' ? 'grid' : 'single';
+    relayout(); saveConfig(); sendState();
+  });
   ipcMain.on('set-toolbar-expanded', (_e, expanded) => {
     toolbarExpanded = !!expanded;
     relayout(); saveConfig(); sendState();
@@ -773,20 +1333,46 @@ app.whenReady().then(() => {
       properties: ['openDirectory'],
     });
     if (result.canceled || !result.filePaths[0]) return;
-    extensionPath = result.filePaths[0];
+    const resolved = resolveExtensionDir(result.filePaths[0]);
+    if (!resolved) {
+      setNotice(`No manifest.json found in ${result.filePaths[0]} or its subfolders`);
+      toolbarExpanded = true; relayout(); saveConfig(); sendState();
+      return;
+    }
+    extensionPath = resolved;
     await applyExtensionEverywhere(true);
   });
   ipcMain.on('load-detected-extension', async (_e, extPath) => {
     // Only paths the scan itself produced are accepted from the renderer.
     if (!candidates.some(c => c.path === extPath)) return;
-    extensionPath = extPath;
+    const resolved = resolveExtensionDir(extPath);
+    if (!resolved) {
+      scanInstalledExtensions();
+      if (repairExtensionPath()) { await applyExtensionEverywhere(true); return; }
+      setNotice('That extension folder is gone; rescanned installed browsers');
+      sendState();
+      return;
+    }
+    extensionPath = resolved;
     await applyExtensionEverywhere(true);
   });
-  ipcMain.on('rescan-extensions', () => { scanInstalledExtensions(); sendState(); });
+  ipcMain.on('rescan-extensions', () => {
+    scanInstalledExtensions();
+    if (repairExtensionPath()) { applyExtensionEverywhere(true); return; }
+    setNotice(`Found ${candidates.length} extension(s) in installed browsers`);
+    sendState();
+  });
   ipcMain.on('toggle-extension-popup', () => {
     const holder = focusedHolder();
     if (holder) toggleExtensionPopup(holder);
   });
-  ipcMain.on('write-diagnostic', () => { try { writeDiagnosticReport(); } catch { /* status stays */ } });
+  ipcMain.on('write-diagnostic', () => {
+    try {
+      const file = writeDiagnosticReport();
+      setNotice(`Diagnostics saved: ${file}`);
+    } catch (e) {
+      setNotice(`Diagnostics failed: ${e.message}`);
+    }
+  });
 });
 app.on('window-all-closed', () => app.quit());
