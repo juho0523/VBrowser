@@ -312,7 +312,14 @@ function groupObject(holder) {
 }
 function allGroupsFor(holder) {
   const groups = visibleHoldersFor(holder).map(groupObject);
-  if (holder.isSupervisor) groups.push(...customTabGroups.values());
+  // Custom groups (tabs.group) are visible to their owning holder and to
+  // the supervisor; strip the internal owner tag from the public shape.
+  for (const g of customTabGroups.values()) {
+    if (holder.isSupervisor || g.ownerHolderId === holder.id) {
+      const { ownerHolderId, ...pub } = g;
+      groups.push(pub);
+    }
+  }
   return groups;
 }
 function findTabForExtension(holder, tabId) {
@@ -467,9 +474,10 @@ async function handleExtensionApi({ holderId, extensionId, api, method, args }) 
     let groupId = a[0]?.groupId;
     if (groupId === undefined || groupId === null || groupId < 0) {
       groupId = nextCustomGroupId++;
-      const group = { id: groupId, title: '', color: 'grey', collapsed: false, windowId: win ? win.id : 0 };
+      const group = { id: groupId, title: '', color: 'grey', collapsed: false, windowId: win ? win.id : 0, ownerHolderId: holderId };
       customTabGroups.set(groupId, group);
-      emitExtensionEvent(holderId, 'tabGroups', 'onCreated', [group]);
+      const { ownerHolderId, ...pubGroup } = group;
+      emitExtensionEvent(holderId, 'tabGroups', 'onCreated', [pubGroup]);
     }
     for (const id of tabIds) if (findTabForExtension(holder, id)) tabGroupOverrides.set(id, groupId);
     return groupId;
