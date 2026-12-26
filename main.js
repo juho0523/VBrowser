@@ -55,16 +55,17 @@ function pushLog(list, entry) {
   list.push(entry);
   if (list.length > 300) list.splice(0, list.length - 300);
 }
-// Register the extension-API IPC handlers at module load, before app
-// ready: a persistent session can restore an extension service worker
-// during startup, and its first shim calls must not hit "No handler
-// registered" (seen on Windows with v0.6, where registration waited for
-// the whenReady callback).
-ipcMain.on('vbrowser-extension-subscribe', (e, { holderId }) => {
+// Extension shim IPC. Extension pages reach these through ipcMain, but
+// extension service workers have their own IPC namespace
+// (session.serviceWorkers worker.ipc) and never see ipcMain handlers —
+// that mismatch produced endless "No handler registered" on Windows even
+// with module-load registration. The same handlers are therefore also
+// registered on every extension worker as it starts (setupSessionHandlers).
+function onExtensionSubscribe(sender, { holderId }) {
   if (!extensionSubscribers.has(holderId)) extensionSubscribers.set(holderId, new Set());
-  extensionSubscribers.get(holderId).add(e.sender);
-});
-ipcMain.handle('vbrowser-extension-api', async (_e, payload) => {
+  extensionSubscribers.get(holderId).add(sender);
+}
+async function onExtensionApi(_e, payload) {
   const call = `${payload?.api}.${payload?.method}`;
   try {
     const result = await handleExtensionApi(payload);
@@ -76,7 +77,9 @@ ipcMain.handle('vbrowser-extension-api', async (_e, payload) => {
     console.log(`[vb] ${payload?.holderId} ${call} FAILED: ${error.message}`);
     throw error;
   }
-});
+}
+ipcMain.on('vbrowser-extension-subscribe', (e, payload) => onExtensionSubscribe(e.sender, payload));
+ipcMain.handle('vbrowser-extension-api', onExtensionApi);
 const contextMenuItems = new Map(); // holderId -> Map<itemId,item>
 const extensionAlarms = new Map(); // holderId -> Map<name,{name,scheduledTime,periodInMinutes,timer}>
 const sidePanelState = new Map(); // holderId -> {openPanelOnActionClick,path,enabled}
@@ -360,6 +363,27 @@ function setupSessionHandlers(holder) {
     'media', 'geolocation', 'pointerLock', 'persistent-storage', 'storage-access', 'local-fonts']);
   ses.setPermissionRequestHandler((_wc, permission, callback) => callback(allowed.has(permission)));
   ses.setPermissionCheckHandler((_wc, permission) => allowed.has(permission));
+  // Register shim IPC on each extension service worker: worker IPC is a
+  // separate namespace from ipcMain (see onExtensionApi above).
+  try {
+    const wiredWorkers = new WeakSet();
+    ses.serviceWorkers.on('running-status-changed', ({ runningStatus, versionId }) => {
+      if (runningStatus !== 'starting') return;
+      const worker = ses.serviceWorkers.getWorkerFromVersionID(versionId);
+      if (!worker || wiredWorkers.has(worker)) return;
+      if (!String(worker.scope || '').startsWith('chrome-extension://')) return;
+      wiredWorkers.add(worker);
+      try {
+        worker.ipc.handle('vbrowser-extension-api', onExtensionApi);
+        worker.ipc.on('vbrowser-extension-subscribe', (_e, payload) => {
+          onExtensionSubscribe({
+            send: (channel, data) => worker.send(channel, data),
+            isDestroyed: () => false,
+          }, payload);
+        });
+      } catch { /* worker already gone */ }
+    });
+  } catch { /* serviceWorkers API unavailable */ }
   // Surface the extension service worker's console: pairing failures and
   // missing-API errors show up here first.
   try {
