@@ -2,7 +2,7 @@
 
 ## The mental model
 
-Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the hypervisor: it creates, arranges, and destroys guest browsers. Each **VB** (virtual browser) is a guest: a group of windows that share one isolated session, like one browser profile. Above the guests sits the **supervisor panel**, an always-present window with its own session where the supervising Muse lives.
+Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the hypervisor: it creates, arranges, and destroys guest browsers. Each **VB** (virtual browser) is a guest: a group of windows that share one isolated session, like one browser profile. Above the guests sits the **supervisor**, an always-present browser group with its own session and its own windows where the supervising Muse lives. The supervisor is a special VB, not a single page.
 
 ```
 ┌─ Host shell (Electron main process + toolbar) ─────────────────┐
@@ -20,14 +20,14 @@ Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the h
 | Layer | Role | Session |
 |---|---|---|
 | Host shell | Creates/deletes/arranges VBs, loads extensions, shows status | — |
-| Supervisor panel | Always-present home of the supervisor Muse | `persist:supervisor` |
+| Supervisor | Always-present browser group, home of the supervisor Muse; holds several windows like a VB | `persist:supervisor` |
 | VB (guest group) | Isolated browser group with its own Muse extension instance | `persist:guest-N` |
 | Window | An individual page inside a VB | Shares the VB session |
 
 ## Components
 
 - **`main.js`** — the host shell's main process. Owns every `WebContentsView` (supervisor, VB windows, toolbar), session partitions, extension detection/loading, layout, state persistence, and the diagnostic report.
-- **`toolbar.html`** — the host UI: VB chips, window chips, address bar, extension picker, status line. It holds no state of its own; it renders what the main process sends.
+- **`toolbar.html`** — the compact host UI (3 rows): holder chips (Supervisor + VBs), window chips for the focused holder, and an address bar that follows the focused pane. The extension picker is a collapsible fourth row. It holds no state of its own; it renders what the main process sends.
 - **`preload.js`** — the narrow IPC bridge between the toolbar and the main process. Guest pages and the supervisor panel get no preload and no Node access.
 
 ## Sessions and isolation
@@ -45,17 +45,16 @@ Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the h
 
 ## Control and permissions
 
-Current state (v0.4): the supervisor panel and the VBs are isolated from each other. The supervisor Muse can see its own panel only; it cannot yet operate other VBs.
+Current state (v0.5): control goes through the extension API layer (`electron-chrome-extensions`), not through extensions talking to each other.
 
-Target model:
-
-- The Muse inside a VB operates only that VB's windows. VBs cannot reach each other; session isolation enforces this.
-- The supervisor Muse can access all VBs — but **through a host-provided control interface** (API/MCP), never by extensions talking to each other directly. The host main process already holds references to every window's `webContents`, so the interface can expose operations such as listing VBs/windows, opening windows and URLs, taking screenshots, and sending input, scoped to the supervisor only.
-- Building that control interface is the next major step (see [Roadmap](roadmap.md)).
+- Each holder gets an extension-API instance for its session. A VB's extension sees only that VB's windows as `chrome.tabs`; session isolation keeps VBs apart.
+- The supervisor's extension sees **every** window — supervisor and all VBs — as tabs. It can query them, activate one (`chrome.tabs.update({active: true})` focuses that holder/window), navigate, reload, and close them. `chrome.tabs.create` from the supervisor opens a window in the active VB; `chrome.windows.create` opens a new VB. Tab `groupId` identifies the holder (0 = supervisor, N = VB N).
+- Registering VB windows in the supervisor's tab store crosses sessions, which the library's public `addTab()` rejects; the host uses the library's internal store for that, so the library version is pinned (4.10.0).
+- Limits: APIs the layer and Electron do not implement (for example `chrome.sidePanel`, `chrome.scripting`) remain unavailable to extensions. The extension popup/side-panel page is opened by the host as an overlay instead. Whether the Muse extension works within these limits is the open validation item.
 
 ## State and persistence
 
-VBs, their windows and last URLs, the supervisor panel's URL and visibility, the layout mode, and the chosen extension path are saved to a config file and restored on restart. Session data itself persists through the `persist:` partitions.
+Every holder's windows and last URLs, the supervisor's visibility, the focused holder, the layout mode, and the chosen extension path are saved to a config file and restored on restart. Session data itself persists through the `persist:` partitions.
 
 ## Technology choices
 
@@ -67,4 +66,4 @@ VBs, their windows and last URLs, the supervisor panel's URL and visibility, the
 
 - Every VB session lives inside one host app, so app locking, session-data protection, and Electron security updates matter.
 - Passwords are never stored by the host. Logins happen inside each VB session directly.
-- The future supervisor control interface must be reachable only from the supervisor, not from guest pages.
+- Cross-session tab access is granted only to the supervisor's extension instance. VB extensions never see other holders' windows.

@@ -5,55 +5,62 @@
 <title>VBrowser Host</title>
 <style>
   * { box-sizing: border-box; margin: 0; font-family: system-ui, sans-serif; }
-  body { background: #17171f; color: #eee; padding: 8px 10px; overflow: hidden; }
-  .row { display: flex; align-items: center; gap: 6px; }
-  .row + .row { margin-top: 8px; }
-  .row-label { font-size: 11px; color: #888; width: 34px; flex: none; }
-  button, select { background: #2c2c36; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 13px; }
+  body { background: #17171f; color: #eee; padding: 5px 8px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 5px; height: 30px; }
+  .row + .row { margin-top: 4px; }
+  button, select { background: #2c2c36; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 3px 8px; cursor: pointer; font-size: 12.5px; height: 26px; flex: none; }
   button:hover { background: #3a3a48; }
   button:disabled { opacity: .35; cursor: default; }
   button.toggled { background: #2e4a3a; border-color: #3f6b52; }
-  .chip { display: flex; align-items: center; gap: 6px; max-width: 260px; }
+  .chips { display: flex; align-items: center; gap: 5px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; min-width: 0; }
+  .chips::-webkit-scrollbar { display: none; }
+  .chip { display: flex; align-items: center; gap: 5px; max-width: 220px; }
   .chip.active { background: #4a5cff; border-color: #4a5cff; }
+  .chip.supervisor.active { background: #1f7a5c; border-color: #1f7a5c; }
   .chip.window.active { background: #6b4aff; border-color: #6b4aff; }
   .chip .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chip .close { padding: 0 4px; border: none; background: transparent; }
-  #address { flex: 1; background: #101016; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 6px 10px; font-size: 13px; outline: none; }
+  .chip .close { padding: 0 3px; opacity: .75; }
+  .chip .close:hover { opacity: 1; }
+  #address { flex: 1; min-width: 0; background: #101016; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 4px 9px; font-size: 12.5px; height: 26px; outline: none; }
+  #address:focus { border-color: #4a5cff; }
   #detected { flex: 1; min-width: 0; }
-  .spacer { flex: 1; }
-  .status { font-size: 11px; color: #aaa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spacer { flex: 1; min-width: 4px; }
+  .status { font-size: 10.5px; color: #999; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42%; flex: none; }
+  #picker-row { display: none; }
+  body.expanded #picker-row { display: flex; }
 </style>
 </head>
 <body>
   <div class="row">
-    <span class="row-label">VB</span>
-    <span class="row" id="chips"></span>
+    <span class="chips" id="holder-chips"></span>
+    <button id="add-guest">+ VB</button>
     <span class="spacer"></span>
-    <button id="supervisor-toggle" title="Show/hide the supervisor panel on the left">Supervisor</button>
-    <button id="layout">Show all</button>
+    <button id="layout" title="Show every VB at once / show one VB">Show all</button>
+    <button id="supervisor-toggle" title="Show/hide the supervisor panel">Supervisor</button>
+    <button id="picker-toggle" title="Extension settings">Extensions</button>
+    <button id="diagnostic" title="Save a diagnostic report to the Downloads folder">Diagnostics</button>
   </div>
   <div class="row">
-    <span class="row-label">Win</span>
-    <span class="row" id="window-chips"></span>
+    <span class="chips" id="window-chips"></span>
+    <button id="add-window">+ Window</button>
+    <span class="spacer"></span>
+    <span class="status" id="status"></span>
   </div>
   <div class="row">
-    <button id="back">←</button>
-    <button id="forward">→</button>
-    <button id="reload">⟳</button>
-    <input id="address" placeholder="Enter an address (opens in the active window of the active VB)">
+    <button id="back" title="Back">←</button>
+    <button id="forward" title="Forward">→</button>
+    <button id="reload" title="Reload">⟳</button>
+    <input id="address" placeholder="Address">
+    <button id="extension-popup" title="Open the extension popup for the focused browser">Extension</button>
   </div>
-  <div class="row">
+  <div class="row" id="picker-row">
     <select id="detected" title="Extensions found in installed browsers"></select>
     <button id="load-detected">Load this extension</button>
     <button id="rescan" title="Rescan extensions">↻</button>
-    <button id="extension">Choose folder…</button>
-    <button id="open-ui" title="Open the extension UI page in a new window inside the active VB">Extension UI (VB)</button>
-    <button id="open-supervisor-ui" title="Open the extension UI page inside the supervisor panel">Extension UI (Supervisor)</button>
-    <button id="diagnostic" title="Save a diagnostic report to the Downloads folder">Save diagnostics</button>
+    <button id="choose-folder">Choose folder…</button>
   </div>
-  <div class="row"><span class="status" id="status"></span></div>
 <script>
-  const chipsEl = document.getElementById('chips');
+  const holderChipsEl = document.getElementById('holder-chips');
   const windowChipsEl = document.getElementById('window-chips');
   const addressEl = document.getElementById('address');
   const backBtn = document.getElementById('back');
@@ -63,7 +70,10 @@
   const loadDetectedBtn = document.getElementById('load-detected');
   const supervisorToggleBtn = document.getElementById('supervisor-toggle');
   const layoutBtn = document.getElementById('layout');
+  const pickerToggleBtn = document.getElementById('picker-toggle');
+  const extensionPopupBtn = document.getElementById('extension-popup');
   let lastCandidateKey = '';
+  let toolbarExpanded = false;
 
   function renderCandidates(state) {
     const key = state.candidates.map((c) => c.path).join('|');
@@ -91,9 +101,9 @@
     loadDetectedBtn.disabled = !detectedEl.value;
   }
 
-  function chip(label, title, active, onSelect, onClose) {
+  function chip(label, title, className, onSelect, onClose) {
     const el = document.createElement('button');
-    el.className = 'chip' + (active ? ' active' : '');
+    el.className = 'chip ' + className;
     el.title = title;
     const text = document.createElement('span');
     text.className = 'label';
@@ -111,73 +121,76 @@
   }
 
   function render(state) {
-    // VB group chips
-    chipsEl.innerHTML = '';
-    for (const guest of state.guests) {
-      chipsEl.appendChild(chip(
-        `${guest.name} (${guest.windows.length} windows)`,
-        `${guest.partition} · ${guest.extensionStatus}`,
-        guest.id === state.activeGuestId,
-        () => window.host.selectGuest(guest.id),
-        () => window.host.closeGuest(guest.id),
-      ));
-    }
-    const addGuest = document.createElement('button');
-    addGuest.textContent = '+ Add VB';
-    addGuest.onclick = () => window.host.addGuest();
-    chipsEl.appendChild(addGuest);
-
+    toolbarExpanded = state.toolbarExpanded;
+    document.body.className = toolbarExpanded ? 'expanded' : '';
+    pickerToggleBtn.className = toolbarExpanded ? 'toggled' : '';
     supervisorToggleBtn.className = state.supervisorVisible ? 'toggled' : '';
     layoutBtn.textContent = state.layout === 'grid' ? 'Show one' : 'Show all';
 
-    // Window chips of the active VB
+    const holders = [...(state.supervisor ? [state.supervisor] : []), ...state.guests];
+    const focused = holders.find((h) => h.id === state.focusedHolderId) || holders[0];
+
+    // Holder chips: Supervisor first, then VBs. The focused holder is the
+    // one the window row, address bar, and Extension button act on.
+    holderChipsEl.innerHTML = '';
+    for (const holder of holders) {
+      const isSupervisor = holder.id === 'supervisor';
+      holderChipsEl.appendChild(chip(
+        `${holder.name} (${holder.windows.length})`,
+        `${holder.partition} · ${holder.extensionStatus}`,
+        (isSupervisor ? 'supervisor ' : '') + (focused && holder.id === focused.id ? 'active' : ''),
+        () => window.host.selectHolder(holder.id),
+        isSupervisor ? null : () => window.host.closeGuest(holder.id),
+      ));
+    }
+
+    // Window chips of the focused holder (supervisor included).
     windowChipsEl.innerHTML = '';
-    const active = state.guests.find((g) => g.id === state.activeGuestId);
-    if (active) {
-      for (const w of active.windows) {
-        const el = chip(
+    if (focused) {
+      for (const w of focused.windows) {
+        windowChipsEl.appendChild(chip(
           w.title,
           w.url,
-          w.id === active.activeWindowId,
+          'window ' + (w.id === focused.activeWindowId ? 'active' : ''),
           () => window.host.selectWindow(w.id),
-          active.windows.length > 1 ? () => window.host.closeWindow(w.id) : null,
-        );
-        el.classList.add('window');
-        windowChipsEl.appendChild(el);
+          focused.windows.length > 1 ? () => window.host.closeWindow(w.id) : null,
+        ));
       }
-      const addWindow = document.createElement('button');
-      addWindow.textContent = '+ New window';
-      addWindow.onclick = () => window.host.addWindow();
-      windowChipsEl.appendChild(addWindow);
     }
 
     renderCandidates(state);
 
-    const activeWindow = active?.windows.find((w) => w.id === active.activeWindowId);
-    if (active && activeWindow) {
+    const activeWindow = focused?.windows.find((w) => w.id === focused.activeWindowId);
+    if (focused && activeWindow) {
       if (document.activeElement !== addressEl) addressEl.value = activeWindow.url;
+      addressEl.placeholder = `Address — ${focused.name}`;
       backBtn.disabled = !activeWindow.canGoBack;
       forwardBtn.disabled = !activeWindow.canGoForward;
+      extensionPopupBtn.className =
+        state.extensionPopupHolderId === focused.id ? 'toggled' : '';
+      extensionPopupBtn.title =
+        `Open the extension popup in ${focused.name} · ${focused.extensionStatus}`;
       statusEl.textContent =
-        `Supervisor: ${state.supervisor?.extensionStatus || '-'} · ` +
-        `${active.name}/${activeWindow.id} · ${active.partition} · ${active.extensionStatus}` +
-        (state.extensionPath ? ` · ${state.extensionPath}` : '') +
+        `${focused.name} · ${focused.extensionStatus}` +
         (state.diagnosticPath ? ` · Diagnostics saved: ${state.diagnosticPath}` : '');
-      statusEl.title = statusEl.textContent;
+      statusEl.title = statusEl.textContent +
+        (state.extensionPath ? `\n${state.extensionPath}` : '');
     }
   }
 
   window.host.onState(render);
+  document.getElementById('add-guest').onclick = () => window.host.addGuest();
+  document.getElementById('add-window').onclick = () => window.host.addWindow();
   backBtn.onclick = () => window.host.navAction('back');
   forwardBtn.onclick = () => window.host.navAction('forward');
   document.getElementById('reload').onclick = () => window.host.navAction('reload');
-  document.getElementById('extension').onclick = () => window.host.chooseExtension();
+  document.getElementById('choose-folder').onclick = () => window.host.chooseExtension();
   document.getElementById('rescan').onclick = () => window.host.rescanExtensions();
-  document.getElementById('open-ui').onclick = () => window.host.openExtensionUi();
-  document.getElementById('open-supervisor-ui').onclick = () => window.host.openSupervisorExtensionUi();
   document.getElementById('diagnostic').onclick = () => window.host.writeDiagnostic();
   supervisorToggleBtn.onclick = () => window.host.toggleSupervisor();
   layoutBtn.onclick = () => window.host.toggleLayout();
+  pickerToggleBtn.onclick = () => window.host.setToolbarExpanded(!toolbarExpanded);
+  extensionPopupBtn.onclick = () => window.host.toggleExtensionPopup();
   loadDetectedBtn.onclick = () => {
     if (detectedEl.value) window.host.loadDetectedExtension(detectedEl.value);
   };

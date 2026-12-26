@@ -19,7 +19,7 @@ Supervisor Muse (host, always-present panel, own session)
 - **VB (virtual browser)** — the group unit. Each VB gets its own session partition, so cookies, logins, and storage never mix between VBs. The Muse browser extension is loaded separately into each VB.
 - **Window** — a page inside a VB. A VB can hold several windows, and windows in the same VB share that VB's session.
 
-The intended permission model: the Muse inside a VB operates only that VB's windows, while the supervisor Muse oversees the whole. The channel the supervisor uses to actually operate VBs is a host-provided control interface, planned as the next step — it is not implemented yet.
+The supervisor is a browser too: it holds several windows, has its own address bar (the address bar follows whichever pane is focused), and runs its own copy of the extension. Permission model: the Muse inside a VB operates only that VB's windows, while the supervisor Muse oversees the whole. Through the extension API layer, the supervisor's extension sees every window (supervisor + all VBs) as `chrome.tabs`, so it can query, activate, and navigate VB windows like tabs in Chrome; each VB's extension sees only its own windows.
 
 ## Run
 
@@ -32,16 +32,16 @@ npm start
 
 ## Testing the extension
 
-1. On launch, the app auto-detects extensions installed in Chrome/Edge/Brave and lists them in the toolbar.
-2. Pick the Muse extension and click **Load this extension**. It is loaded into the supervisor panel and into every VB session separately.
-3. Use **Extension UI (Supervisor)** / **Extension UI (VB)** to check whether the extension UI actually opens.
-4. If something fails, click **Save diagnostics** and check `vbrowser-diagnostic-*.txt` in your Downloads folder.
+1. On launch, the app auto-detects extensions installed in Chrome/Edge/Brave. Open **Extensions** in the toolbar to pick one.
+2. Pick the Muse extension and click **Load this extension**. It is loaded into the supervisor and into every VB session separately.
+3. Focus a pane (Supervisor or a VB) and click **Extension** to open the extension popup over that pane, Chrome-style. Esc closes it.
+4. If something fails, click **Diagnostics** and check `vbrowser-diagnostic-*.txt` in your Downloads folder.
 
 Electron supports only part of the Chrome extension API, so the key validation is whether the Muse extension really works inside an Electron guest. If it does, development continues on Electron; if not, a Chromium fork is the fallback.
 
 ## Status
 
-v0.4 (Electron prototype): supervisor panel, VB groups with multiple windows, per-session extension loading, extension auto-detection, and diagnostics. The app itself runs; extension behavior inside guests and the supervisor control interface are the open items. See [Requirements](docs/requirements.md) and [Roadmap](docs/roadmap.md).
+v0.5 (Electron prototype): the supervisor is a full browser group with its own windows, the toolbar is compact (3 rows, extension picker collapsible), the extension popup opens as an overlay, and an extension API layer (`electron-chrome-extensions`) gives the supervisor's extension every window as `chrome.tabs` while each VB's extension sees only its own. Whether the Muse extension itself works inside Electron guests is the open validation item. See [Requirements](docs/requirements.md) and [Roadmap](docs/roadmap.md).
 
 ## Documentation
 

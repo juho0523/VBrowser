@@ -13,3 +13,5 @@
 - The supervisor Muse can access all VBs; the Muse inside a VB operates only that VB's windows.
 - Managed in a public GitHub repository with docs kept up to date. The user's PC only pulls.
 - The project is developed in English: docs, UI, and code-facing text.
+- The supervisor is a special VB: it holds several windows, has its own address bar, and runs the extension like a browser. The toolbar stays compact (3 rows, extension picker collapsible).
+- Supervisor control goes through the extension API layer: the supervisor's extension sees all windows as `chrome.tabs`; VB extensions see only their own. `electron-chrome-extensions` is pinned at 4.10.0 because cross-session tab registration uses its internal store.

@@ -1,12 +1,15 @@
 {
-  "description": "VBrowser Electron prototype: supervisor panel plus VB groups, each VB holding multiple windows on its own session, per-session extension loading, auto-detection and diagnostics",
-  "devDependencies": {
-    "electron": "^33.0.0"
-  },
-  "main": "main.js",
-  "name": "vbrowser-electron",
-  "scripts": {
-    "start": "electron ."
-  },
-  "version": "0.4.0"
+    "dependencies": {
+        "electron-chrome-extensions": "4.10.0"
+    },
+    "description": "VBrowser Electron prototype: supervisor browser plus VB groups, each holding multiple windows on its own session, per-session extension loading with a chrome.tabs API layer, auto-detection and diagnostics",
+    "devDependencies": {
+        "electron": "^44.1.0"
+    },
+    "main": "main.js",
+    "name": "vbrowser-electron",
+    "scripts": {
+        "start": "electron ."
+    },
+    "version": "0.5.0"
 }

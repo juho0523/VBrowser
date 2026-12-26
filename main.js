@@ -1,29 +1,62 @@
-// VBrowser Electron prototype v0.4: host shell + supervisor panel + guest
-// browsers (VBs). A VB is a group: it owns one persistent session partition
-// and can hold several windows (tab-like WebContentsViews) that share that
-// session. The supervisor panel on the left has its own partition
-// (persist:supervisor) and is always available to coordinate the whole
-// flow. The chosen extension is loaded into the supervisor session and into
-// every VB session separately, so each side runs its own copy.
-// v0.3 features kept: auto-detection of extensions installed in
-// Chrome/Edge/Brave, per-session loading, opening the extension UI page
-// (Electron has no extension toolbar button), diagnostic report.
+// VBrowser Electron prototype v0.5: host shell + supervisor + guest
+// browsers (VBs). A "holder" is a group with one persistent session
+// partition and several windows (tab-like WebContentsViews) sharing that
+// session. The supervisor is a special holder: always present on the left,
+// with its own partition (persist:supervisor) and its own windows, just
+// like a VB. The chosen extension is loaded into every holder's session
+// separately, so each side runs its own copy.
+//
+// Extension API layer (electron-chrome-extensions): each holder gets an
+// ElectronChromeExtensions instance for its session. A VB's extension sees
+// only that VB's windows as chrome.tabs. The supervisor's extension sees
+// every window (supervisor + all VBs) as tabs, so the supervisor Muse can
+// query/activate/navigate VB windows the way a Chrome extension works with
+// tabs. Cross-session tab registration uses the library's internal store
+// because its public addTab() rejects tabs from another session; the
+// library version is pinned for that reason.
 const { app, BrowserWindow, WebContentsView, ipcMain, session, dialog } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const TOOLBAR_HEIGHT = 196;
+let ElectronChromeExtensions = null;
+try {
+  ({ ElectronChromeExtensions } = require('electron-chrome-extensions'));
+} catch { /* extension API layer unavailable; app still runs without it */ }
+
+const TOOLBAR_HEIGHT = 108;          // compact: 3 rows
+const TOOLBAR_HEIGHT_EXPANDED = 144; // + extension picker row
 const SUPERVISOR_WIDTH = 380;
 const START_URL = 'https://muse.ai';
 let win = null, toolbar = null, activeGuestId = null, layout = 'single';
+let focusedHolderId = 'supervisor';
+let toolbarExpanded = false;
 let nextGuestNumber = 1, extensionPath = null, extensionManifest = null;
 let candidates = [];        // extensions found in installed browsers
 let diagnosticPath = null;  // last report written, shown in the status line
-const guests = new Map();   // id -> VB group (see createGuest)
-let supervisor = null;      // { view, partition, extensionStatus, extensionId, lastUrl }
+const guests = new Map();   // id -> VB holder
+let supervisor = null;      // holder with id 'supervisor'
 let supervisorVisible = true;
+let extensionPopup = null;  // { view, holderId }
+const closingWebContents = new Set();
+let suppressSelectCallback = false;
+let startupComplete = false; // focus/select events during restore must not steal focus
 
+const toolbarHeight = () => (toolbarExpanded ? TOOLBAR_HEIGHT_EXPANDED : TOOLBAR_HEIGHT);
+const allHolders = () => [...(supervisor ? [supervisor] : []), ...guests.values()];
+const holderById = (id) => (id === 'supervisor' ? supervisor : guests.get(id));
+const focusedHolder = () => holderById(focusedHolderId) || supervisor || guests.get(activeGuestId);
+
+function findWindowByWebContents(wc) {
+  for (const holder of allHolders()) {
+    for (const [winId, entry] of holder.windows) {
+      if (entry.view.webContents === wc) return { holder, winId, entry };
+    }
+  }
+  return null;
+}
+
+// ---------- config ----------
 const configPath = () => path.join(app.getPath('userData'), 'vbrowser-config.json');
 function loadConfig() {
   try {
@@ -31,21 +64,27 @@ function loadConfig() {
     extensionPath = c.extensionPath || null;
     nextGuestNumber = c.nextGuestNumber || 1;
     if (typeof c.supervisorVisible === 'boolean') supervisorVisible = c.supervisorVisible;
+    if (typeof c.toolbarExpanded === 'boolean') toolbarExpanded = c.toolbarExpanded;
+    if (c.focusedHolderId) focusedHolderId = c.focusedHolderId;
     return c;
   } catch { return {}; }
+}
+function serializeHolder(h) {
+  return {
+    id: h.id, name: h.name,
+    activeWindowId: h.activeWindowId,
+    nextWindowNumber: h.nextWindowNumber,
+    windows: [...h.windows.entries()].map(([winId, w]) => ({ id: winId, url: w.lastUrl || null })),
+  };
 }
 function saveConfig() {
   try {
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
     fs.writeFileSync(configPath(), JSON.stringify({
-      extensionPath, nextGuestNumber, supervisorVisible, activeGuestId,
-      supervisorUrl: supervisor?.lastUrl || null,
-      guests: [...guests.entries()].map(([id, g]) => ({
-        id, name: g.name,
-        activeWindowId: g.activeWindowId,
-        nextWindowNumber: g.nextWindowNumber,
-        windows: [...g.windows.entries()].map(([winId, w]) => ({ id: winId, url: w.lastUrl || null })),
-      })),
+      extensionPath, nextGuestNumber, supervisorVisible, toolbarExpanded,
+      activeGuestId, focusedHolderId,
+      supervisor: supervisor ? serializeHolder(supervisor) : null,
+      guests: [...guests.values()].map(serializeHolder),
     }, null, 2));
   } catch { /* config is best-effort */ }
 }
@@ -132,19 +171,131 @@ function scanInstalledExtensions() {
   }
   // Muse first, then alphabetical: the experiment target should be one click.
   found.sort((a, b) =>
-    (/claude/i.test(b.name) - /claude/i.test(a.name)) || a.name.localeCompare(b.name));
+    (/muse/i.test(b.name) - /muse/i.test(a.name)) || a.name.localeCompare(b.name));
   candidates = found;
   return found;
 }
 
+// ---------- extension API layer (chrome.tabs etc.) ----------
+function setupExtensionApi(holder) {
+  if (!ElectronChromeExtensions || holder.extensionsApi) return;
+  try {
+    holder.extensionsApi = new ElectronChromeExtensions({
+      session: session.fromPartition(holder.partition),
+      // chrome.tabs.create: a VB extension opens a window in its own VB.
+      // The supervisor extension opens a window in the active VB (the work
+      // area), like a new tab in the browser it supervises.
+      createTab: async (details) => {
+        const target = holder.isSupervisor
+          ? (guests.get(activeGuestId) || holder)
+          : holder;
+        const winId = createWindow(target, { url: details.url || null });
+        if (details.active === false) {
+          // Keep focus where it was; the new window exists in the background.
+        } else {
+          activateWindow(target, winId);
+        }
+        return [target.windows.get(winId).view.webContents, win];
+      },
+      // chrome.tabs.update({active:true}) and friends land here.
+      selectTab: (tab) => {
+        if (suppressSelectCallback || !startupComplete) return;
+        const loc = findWindowByWebContents(tab);
+        if (loc) activateWindow(loc.holder, loc.winId);
+      },
+      // chrome.tabs.remove
+      removeTab: (tab) => {
+        if (closingWebContents.has(tab)) return;
+        const loc = findWindowByWebContents(tab);
+        if (!loc) return;
+        if (loc.holder.windows.size <= 1) {
+          // A holder always keeps one window: reset it instead of closing,
+          // and re-register the tab the library just dropped.
+          tab.loadURL(START_URL);
+          queueMicrotask(() => registerTab(loc.holder, loc.entry));
+          return;
+        }
+        closeWindow(loc.holder.id, loc.winId);
+      },
+      // chrome.windows.create: supervisor -> a new VB; VB -> a new window.
+      createWindow: async (details) => {
+        const url = Array.isArray(details.url) ? details.url[0] : details.url;
+        if (holder.isSupervisor) {
+          const id = await createGuest();
+          const guest = guests.get(id);
+          if (url && guest) {
+            const winId = createWindow(guest, { url });
+            activateWindow(guest, winId);
+          }
+        } else {
+          const winId = createWindow(holder, { url: url || null });
+          activateWindow(holder, winId);
+        }
+        return win;
+      },
+      // One host window only; chrome.windows.remove is a no-op here.
+      removeWindow: async () => {},
+      assignTabDetails: (details, tab) => {
+        const loc = findWindowByWebContents(tab);
+        if (loc) {
+          details.groupId = loc.holder.isSupervisor
+            ? 0
+            : (Number(loc.holder.id.replace('guest-', '')) || -1);
+        }
+      },
+    });
+    holder.extensionApiError = null;
+  } catch (e) {
+    holder.extensionsApi = null;
+    holder.extensionApiError = e.message;
+  }
+}
+
+function registerTab(holder, entry) {
+  const wc = entry.view.webContents;
+  suppressSelectCallback = true;
+  try {
+    // Own session: public API.
+    try { holder.extensionsApi?.addTab(wc, win); } catch { /* already added */ }
+    // Supervisor session also tracks every VB window as a tab. The public
+    // addTab() rejects cross-session tabs, so go through the store.
+    if (!holder.isSupervisor && supervisor?.extensionsApi) {
+      const store = supervisor.extensionsApi.ctx?.store;
+      if (store?.addTab) store.addTab(wc, win);
+    }
+  } finally {
+    suppressSelectCallback = false;
+  }
+}
+
+function unregisterTab(entry) {
+  const wc = entry.view.webContents;
+  for (const holder of allHolders()) {
+    const store = holder.extensionsApi?.ctx?.store;
+    try { store?.removeTab(wc); } catch { /* not registered there */ }
+  }
+}
+
+function notifyTabActivated(holder, entry) {
+  const wc = entry.view.webContents;
+  suppressSelectCallback = true;
+  try {
+    try { holder.extensionsApi?.selectTab(wc); } catch { /* not tracked */ }
+    if (!holder.isSupervisor && supervisor?.extensionsApi?.api?.tabs) {
+      try { supervisor.extensionsApi.api.tabs.onActivated(wc.id); } catch { /* ignore */ }
+    }
+  } finally {
+    suppressSelectCallback = false;
+  }
+}
+
 // ---------- extension loading ----------
-// A "holder" is anything with its own session partition that should run its
-// own copy of the extension: the supervisor panel or one VB group.
 function readManifest(dir) {
   return dir ? readJson(path.join(dir, 'manifest.json')) : null;
 }
 
 async function loadExtensionIntoHolder(holder) {
+  setupExtensionApi(holder);
   if (!extensionPath) { holder.extensionStatus = 'No extension selected'; holder.extensionId = null; sendState(); return; }
   try {
     const ses = session.fromPartition(holder.partition);
@@ -168,20 +319,17 @@ async function loadExtensionIntoHolder(holder) {
 async function applyExtensionEverywhere(reloadPages) {
   extensionManifest = readManifest(extensionPath);
   saveConfig();
-  const holders = [...(supervisor ? [supervisor] : []), ...guests.values()];
-  for (const holder of holders) {
+  for (const holder of allHolders()) {
     holder.extensionStatus = 'Loading extension…';
     await loadExtensionIntoHolder(holder);
-    if (!reloadPages) continue;
-    if (holder === supervisor) supervisor.view.webContents.reload();
-    else for (const w of holder.windows.values()) w.view.webContents.reload();
+    if (reloadPages) {
+      for (const w of holder.windows.values()) w.view.webContents.reload();
+    }
   }
   sendState();
 }
 
-// Electron has no extension toolbar, so open the extension's own page
-// (popup / side panel / options) directly. In a VB it opens as a new
-// window of that VB; in the supervisor it loads inside the panel.
+// The extension's own page: action popup first, then side panel, then options.
 function extensionUiPath(manifest) {
   if (!manifest) return null;
   return manifest.action?.default_popup ||
@@ -203,20 +351,42 @@ function extensionUiUrl(holder) {
   return `chrome-extension://${holder.extensionId}/${uiPath}`;
 }
 
-function openExtensionUiInActiveGuest() {
-  const guest = guests.get(activeGuestId);
-  if (!guest) return;
-  const url = extensionUiUrl(guest);
-  if (url) createWindow(guest, { url });
+// Chrome-style extension popup: an overlay anchored to the focused pane,
+// instead of replacing the page underneath.
+function closeExtensionPopup() {
+  if (!extensionPopup) return;
+  win.contentView.removeChildView(extensionPopup.view);
+  extensionPopup.view.webContents.close();
+  extensionPopup = null;
+  sendState();
 }
 
-function openExtensionUiInSupervisor() {
-  if (!supervisor) return;
-  const url = extensionUiUrl(supervisor);
+function toggleExtensionPopup(holder) {
+  if (extensionPopup && extensionPopup.holderId === holder.id) {
+    closeExtensionPopup();
+    return;
+  }
+  closeExtensionPopup();
+  const url = extensionUiUrl(holder);
   if (!url) return;
-  supervisorVisible = true;
-  supervisor.view.webContents.loadURL(url);
-  relayout(); saveConfig(); sendState();
+  const view = new WebContentsView({ webPreferences: {
+    session: session.fromPartition(holder.partition),
+    contextIsolation: true, nodeIntegration: false, sandbox: true,
+  }});
+  extensionPopup = { view, holderId: holder.id };
+  win.contentView.addChildView(view);
+  view.webContents.on('before-input-event', (_e, input) => {
+    if (input.type === 'keyDown' && input.key === 'Escape') closeExtensionPopup();
+  });
+  view.webContents.setWindowOpenHandler(({ url: openUrl }) => {
+    const winId = createWindow(holder, { url: openUrl });
+    activateWindow(holder, winId);
+    closeExtensionPopup();
+    return { action: 'deny' };
+  });
+  view.webContents.loadURL(url);
+  relayout(); sendState();
+  view.webContents.focus();
 }
 
 // ---------- diagnostics ----------
@@ -232,6 +402,7 @@ function writeDiagnosticReport() {
   lines.push(`Generated: ${new Date().toISOString()}`);
   lines.push(`Platform: ${process.platform} ${os.release()} (${os.arch()})`);
   lines.push(`Electron: ${process.versions.electron} / Chrome: ${process.versions.chrome} / Node: ${process.versions.node}`);
+  lines.push(`Extension API layer: ${ElectronChromeExtensions ? 'electron-chrome-extensions loaded' : 'unavailable'}`);
   lines.push('');
   lines.push(`Selected extension path: ${extensionPath || '(none)'}`);
   if (extensionManifest) {
@@ -244,23 +415,20 @@ function writeDiagnosticReport() {
     lines.push(`content_scripts: ${(m.content_scripts || []).length}`);
   }
   lines.push('');
-  if (supervisor) {
-    lines.push(`[Supervisor panel] partition=${supervisor.partition} visible=${supervisorVisible}`);
-    lines.push(`  Status: ${supervisor.extensionStatus}`);
-    lines.push(`  Current URL: ${supervisor.view.webContents.getURL()}`);
-    lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(supervisor).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
-    lines.push('');
-  }
-  for (const [id, g] of guests) {
-    lines.push(`[${g.name}] id=${id} partition=${g.partition} windows=${g.windows.size}`);
-    lines.push(`  Status: ${g.extensionStatus}`);
-    lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(g).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
-    for (const [winId, w] of g.windows) {
-      const mark = winId === g.activeWindowId ? ' (active)' : '';
+  for (const holder of allHolders()) {
+    const label = holder.isSupervisor ? 'Supervisor' : holder.name;
+    const tracked = holder.extensionsApi?.ctx?.store?.tabs?.size;
+    lines.push(`[${label}] id=${holder.id} partition=${holder.partition} windows=${holder.windows.size}` +
+      (holder.isSupervisor ? ` visible=${supervisorVisible}` : ''));
+    lines.push(`  Status: ${holder.extensionStatus}`);
+    lines.push(`  Extension API: ${holder.extensionsApi ? `active, ${tracked ?? '?'} tabs tracked` : `inactive${holder.extensionApiError ? ` (${holder.extensionApiError})` : ''}`}`);
+    lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(holder).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
+    for (const [winId, w] of holder.windows) {
+      const mark = winId === holder.activeWindowId ? ' (active)' : '';
       lines.push(`  - ${winId}${mark}: ${w.view.webContents.getTitle() || '(no title)'} · ${w.view.webContents.getURL()}`);
     }
+    lines.push('');
   }
-  lines.push('');
   lines.push(`Auto-detected extension candidates (${candidates.length}):`);
   for (const c of candidates) {
     lines.push(`  - ${c.name} ${c.version} · ${c.browser}/${c.profile} · ${c.path}`);
@@ -272,79 +440,116 @@ function writeDiagnosticReport() {
   return diagnosticPath;
 }
 
-// ---------- supervisor panel ----------
-async function createSupervisor(savedUrl) {
-  const partition = 'persist:supervisor';
-  const view = new WebContentsView({ webPreferences: {
-    session: session.fromPartition(partition),
-    contextIsolation: true, nodeIntegration: false, sandbox: true,
-  }});
-  supervisor = {
-    view, partition,
+// ---------- holders and windows ----------
+function makeHolder({ id, name, partition, isSupervisor = false, saved }) {
+  return {
+    id, name, partition, isSupervisor,
     extensionStatus: 'Checking extension…', extensionId: null,
-    lastUrl: savedUrl || null,
+    extensionsApi: null, extensionApiError: null,
+    windows: new Map(), activeWindowId: null,
+    nextWindowNumber: saved?.nextWindowNumber || 1,
   };
-  win.contentView.addChildView(view);
-  const notify = () => sendState();
-  ['page-title-updated', 'did-navigate-in-page', 'did-finish-load']
-    .forEach(ev => view.webContents.on(ev, notify));
-  view.webContents.on('did-navigate', (_e, url) => {
-    if (url && !url.startsWith('chrome-extension://')) { supervisor.lastUrl = url; saveConfig(); }
-    sendState();
-  });
-  // Links from the supervisor stay in the supervisor panel.
-  view.webContents.setWindowOpenHandler(({ url }) => { view.webContents.loadURL(url); return { action: 'deny' }; });
-  relayout(); sendState();
-  await loadExtensionIntoHolder(supervisor);
-  view.webContents.loadURL(supervisor.lastUrl || START_URL);
 }
 
-// ---------- VB groups and their windows ----------
-// guest = { name, partition, extensionStatus, extensionId,
-//           windows: Map<winId, { view, lastUrl }>, activeWindowId,
-//           nextWindowNumber }
-function createWindow(guest, saved) {
-  const number = saved?.id ? Number(saved.id.replace('win-', '')) : guest.nextWindowNumber++;
+function createWindow(holder, saved) {
+  const number = saved?.id ? Number(saved.id.replace('win-', '')) : holder.nextWindowNumber++;
   const winId = saved?.id || `win-${number}`;
-  if (guest.windows.has(winId)) return winId;
-  guest.nextWindowNumber = Math.max(guest.nextWindowNumber, number + 1);
+  if (holder.windows.has(winId)) return winId;
+  holder.nextWindowNumber = Math.max(holder.nextWindowNumber, number + 1);
   const view = new WebContentsView({ webPreferences: {
-    session: session.fromPartition(guest.partition),
+    session: session.fromPartition(holder.partition),
     contextIsolation: true, nodeIntegration: false, sandbox: true,
   }});
   const entry = { view, lastUrl: saved?.url || null };
-  guest.windows.set(winId, entry);
+  holder.windows.set(winId, entry);
   win.contentView.addChildView(view);
+  const wc = view.webContents;
   const notify = () => sendState();
   ['page-title-updated', 'did-navigate-in-page', 'did-finish-load']
-    .forEach(ev => view.webContents.on(ev, notify));
-  view.webContents.on('did-navigate', (_e, url) => {
+    .forEach(ev => wc.on(ev, notify));
+  wc.on('did-navigate', (_e, url) => {
     if (url && !url.startsWith('chrome-extension://')) { entry.lastUrl = url; saveConfig(); }
     sendState();
   });
-  // window.open / target=_blank opens a new window inside the same VB,
-  // sharing the VB session instead of escaping to another session.
-  view.webContents.setWindowOpenHandler(({ url }) => {
-    createWindow(guest, { url });
+  // Clicking a pane focuses its holder, so the address bar and window row
+  // follow. Mouse events only: page loads also emit focus events, and
+  // those must not steal the focused holder.
+  wc.on('before-mouse-event', (_e, mouse) => {
+    if (!startupComplete || mouse.type !== 'mouseDown') return;
+    if (holder.activeWindowId !== winId) return;
+    if (focusedHolderId !== holder.id) {
+      activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+    }
+  });
+  wc.once('destroyed', () => closingWebContents.delete(wc));
+  // window.open / target=_blank opens a new window inside the same holder,
+  // sharing its session instead of escaping to another session. This applies
+  // to the supervisor too: it is a browser, not a single page.
+  wc.setWindowOpenHandler(({ url }) => {
+    const newId = createWindow(holder, { url });
+    activateWindow(holder, newId);
     return { action: 'deny' };
   });
-  guest.activeWindowId = winId;
+  registerTab(holder, entry);
+  if (!holder.activeWindowId) holder.activeWindowId = winId;
   relayout(); saveConfig(); sendState();
-  view.webContents.loadURL(entry.lastUrl || START_URL);
+  wc.loadURL(entry.lastUrl || START_URL);
   return winId;
 }
 
-function closeWindow(guestId, winId) {
-  const guest = guests.get(guestId);
-  if (!guest || !guest.windows.has(winId)) return;
-  if (guest.windows.size <= 1) return; // a VB always keeps at least one window
-  const entry = guest.windows.get(winId);
+function activateWindow(holder, winId, { keepLayout = false } = {}) {
+  if (!holder || !holder.windows.has(winId)) return;
+  const changed = holder.activeWindowId !== winId || focusedHolderId !== holder.id;
+  holder.activeWindowId = winId;
+  focusedHolderId = holder.id;
+  if (holder.isSupervisor) {
+    supervisorVisible = true;
+  } else {
+    activeGuestId = holder.id;
+    if (!keepLayout) layout = 'single';
+  }
+  relayout(); saveConfig(); sendState();
+  if (changed) notifyTabActivated(holder, holder.windows.get(winId));
+}
+
+function closeWindow(holderId, winId) {
+  const holder = holderById(holderId);
+  if (!holder || !holder.windows.has(winId)) return;
+  if (holder.windows.size <= 1) return; // a holder always keeps one window
+  const entry = holder.windows.get(winId);
+  closingWebContents.add(entry.view.webContents);
+  unregisterTab(entry);
   win.contentView.removeChildView(entry.view);
   entry.view.webContents.close();
-  guest.windows.delete(winId);
-  if (guest.activeWindowId === winId) {
-    guest.activeWindowId = guest.windows.keys().next().value ?? null;
+  holder.windows.delete(winId);
+  if (holder.activeWindowId === winId) {
+    holder.activeWindowId = holder.windows.keys().next().value ?? null;
+    if (holder.activeWindowId) {
+      notifyTabActivated(holder, holder.windows.get(holder.activeWindowId));
+    }
   }
+  relayout(); saveConfig(); sendState();
+}
+
+async function restoreWindows(holder, saved, fallbackUrl) {
+  const savedWindows = Array.isArray(saved?.windows) && saved.windows.length
+    ? saved.windows
+    : [{ url: fallbackUrl || saved?.url || null }];
+  for (const w of savedWindows) createWindow(holder, w);
+  if (saved?.activeWindowId && holder.windows.has(saved.activeWindowId)) {
+    holder.activeWindowId = saved.activeWindowId;
+  }
+}
+
+async function createSupervisor(saved, legacyUrl) {
+  supervisor = makeHolder({
+    id: 'supervisor', name: 'Supervisor',
+    partition: 'persist:supervisor', isSupervisor: true, saved,
+  });
+  setupExtensionApi(supervisor);
+  relayout(); sendState();
+  await loadExtensionIntoHolder(supervisor);
+  await restoreWindows(supervisor, saved, legacyUrl);
   relayout(); saveConfig(); sendState();
 }
 
@@ -353,25 +558,16 @@ async function createGuest(saved, activate = true) {
   const id = saved?.id || `guest-${number}`;
   if (guests.has(id)) return id;
   nextGuestNumber = Math.max(nextGuestNumber, number + 1);
-  const guest = {
-    name: saved?.name || `VB ${number}`,
-    partition: `persist:${id}`,
-    extensionStatus: 'Checking extension…', extensionId: null,
-    windows: new Map(), activeWindowId: null,
-    nextWindowNumber: saved?.nextWindowNumber || 1,
-  };
+  const guest = makeHolder({
+    id, name: saved?.name || `VB ${number}`,
+    partition: `persist:${id}`, saved,
+  });
   guests.set(id, guest);
   if (activate || !activeGuestId) activeGuestId = id;
+  setupExtensionApi(guest);
   relayout(); saveConfig(); sendState();
   await loadExtensionIntoHolder(guest);
-  // v0.4 config has windows[]; v0.3 config has a single guests[].url.
-  const savedWindows = Array.isArray(saved?.windows) && saved.windows.length
-    ? saved.windows
-    : [{ url: saved?.url || null }];
-  for (const w of savedWindows) createWindow(guest, w);
-  if (saved?.activeWindowId && guest.windows.has(saved.activeWindowId)) {
-    guest.activeWindowId = saved.activeWindowId;
-  }
+  await restoreWindows(guest, saved, null);
   relayout(); saveConfig(); sendState();
   return id;
 }
@@ -380,11 +576,14 @@ function closeGuest(id) {
   const guest = guests.get(id);
   if (!guest) return;
   for (const entry of guest.windows.values()) {
+    closingWebContents.add(entry.view.webContents);
+    unregisterTab(entry);
     win.contentView.removeChildView(entry.view);
     entry.view.webContents.close();
   }
   guests.delete(id);
   if (activeGuestId === id) activeGuestId = guests.keys().next().value ?? null;
+  if (focusedHolderId === id) focusedHolderId = 'supervisor';
   relayout(); saveConfig(); sendState();
 }
 
@@ -392,17 +591,18 @@ function closeGuest(id) {
 function relayout() {
   if (!win || !toolbar) return;
   const { width, height } = win.getContentBounds();
-  toolbar.setBounds({ x: 0, y: 0, width, height: TOOLBAR_HEIGHT });
+  const top = toolbarHeight();
+  toolbar.setBounds({ x: 0, y: 0, width, height: top });
   const supW = supervisor && supervisorVisible ? SUPERVISOR_WIDTH : 0;
   if (supervisor) {
-    supervisor.view.setVisible(supervisorVisible);
-    if (supervisorVisible) {
-      supervisor.view.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width: supW, height: height - TOOLBAR_HEIGHT });
+    for (const [winId, w] of supervisor.windows) {
+      const active = supervisorVisible && winId === supervisor.activeWindowId;
+      w.view.setVisible(active);
+      if (active) w.view.setBounds({ x: 0, y: top, width: supW, height: height - top });
     }
   }
-  const area = { x: supW, y: TOOLBAR_HEIGHT, width: width - supW, height: height - TOOLBAR_HEIGHT };
+  const area = { x: supW, y: top, width: width - supW, height: height - top };
   const list = [...guests.entries()];
-  // Only each VB's active window is ever shown; other windows stay hidden.
   for (const [, g] of list) {
     for (const [winId, w] of g.windows) {
       if (winId !== g.activeWindowId) w.view.setVisible(false);
@@ -431,6 +631,13 @@ function relayout() {
       if (active) entry.view.setBounds(area);
     }
   }
+  if (extensionPopup) {
+    const holder = holderById(extensionPopup.holderId);
+    const popupW = Math.min(420, width - 16);
+    const popupH = Math.min(640, height - top - 16);
+    const x = holder?.isSupervisor ? 8 : Math.max(8, width - popupW - 8);
+    extensionPopup.view.setBounds({ x, y: top + 8, width: popupW, height: popupH });
+  }
 }
 
 function navState(wc) {
@@ -441,35 +648,37 @@ function navState(wc) {
   };
 }
 
+function holderState(h) {
+  return {
+    id: h.id, name: h.name, partition: h.partition,
+    extensionStatus: h.extensionStatus,
+    activeWindowId: h.activeWindowId,
+    windows: [...h.windows.entries()].map(([winId, w]) => ({
+      id: winId,
+      title: w.view.webContents.getTitle() || winId,
+      url: w.view.webContents.getURL(),
+      ...navState(w.view.webContents),
+    })),
+  };
+}
+
 function sendState() {
-  if (!toolbar) return;
+  if (!toolbar || toolbar.webContents.isDestroyed()) return;
   toolbar.webContents.send('state', {
-    layout, activeGuestId, extensionPath, diagnosticPath, supervisorVisible,
-    supervisor: supervisor ? {
-      partition: supervisor.partition,
-      extensionStatus: supervisor.extensionStatus,
-      title: supervisor.view.webContents.getTitle() || 'Supervisor',
-      url: supervisor.view.webContents.getURL(),
-    } : null,
+    layout, activeGuestId, focusedHolderId, extensionPath, diagnosticPath,
+    supervisorVisible, toolbarExpanded,
+    extensionPopupHolderId: extensionPopup?.holderId || null,
+    supervisor: supervisor ? holderState(supervisor) : null,
     candidates: candidates.map(c => ({
       name: c.name, version: c.version, browser: c.browser, profile: c.profile, path: c.path,
     })),
-    guests: [...guests.entries()].map(([id, g]) => ({
-      id, name: g.name, partition: g.partition, extensionStatus: g.extensionStatus,
-      activeWindowId: g.activeWindowId,
-      windows: [...g.windows.entries()].map(([winId, w]) => ({
-        id: winId,
-        title: w.view.webContents.getTitle() || winId,
-        url: w.view.webContents.getURL(),
-        ...navState(w.view.webContents),
-      })),
-    })),
+    guests: [...guests.values()].map(holderState),
   });
 }
 
-function activeWindowContents() {
-  const guest = guests.get(activeGuestId);
-  return guest?.windows.get(guest.activeWindowId)?.view.webContents ?? null;
+function focusedWindowContents() {
+  const holder = focusedHolder();
+  return holder?.windows.get(holder.activeWindowId)?.view.webContents ?? null;
 }
 function normalizeUrl(input) {
   const text = input.trim();
@@ -479,6 +688,7 @@ function normalizeUrl(input) {
   return `https://www.google.com/search?q=${encodeURIComponent(text)}`;
 }
 
+// ---------- app ----------
 app.whenReady().then(() => {
   const config = loadConfig();
   const savedGuests = Array.isArray(config.guests) ? config.guests : [];
@@ -491,7 +701,7 @@ app.whenReady().then(() => {
   win.contentView.addChildView(toolbar);
   toolbar.webContents.loadFile(path.join(__dirname, 'toolbar.html'));
   toolbar.webContents.on('did-finish-load', async () => {
-    await createSupervisor(config.supervisorUrl || null);
+    await createSupervisor(config.supervisor || null, config.supervisorUrl || null);
     if (savedGuests.length) {
       for (const s of savedGuests) await createGuest(s, false);
       if (config.activeGuestId && guests.has(config.activeGuestId)) {
@@ -500,37 +710,61 @@ app.whenReady().then(() => {
         activeGuestId = guests.keys().next().value ?? null;
       }
     } else { await createGuest(); await createGuest(); }
+    if (!holderById(focusedHolderId)) focusedHolderId = 'supervisor';
+    if (focusedHolderId !== 'supervisor' && guests.has(focusedHolderId)) {
+      activeGuestId = focusedHolderId;
+    }
+    startupComplete = true;
+    const focused = focusedHolder();
+    if (focused?.activeWindowId) {
+      activateWindow(focused, focused.activeWindowId);
+      focused.windows.get(focused.activeWindowId)?.view.webContents.focus();
+    }
     relayout(); saveConfig(); sendState();
   });
   win.on('resize', relayout);
-  ipcMain.on('add-guest', () => createGuest());
+  ipcMain.on('add-guest', async () => {
+    const id = await createGuest();
+    const guest = guests.get(id);
+    if (guest?.activeWindowId) activateWindow(guest, guest.activeWindowId);
+  });
   ipcMain.on('close-guest', (_e, id) => closeGuest(id));
-  ipcMain.on('select-guest', (_e, id) => {
-    if (!guests.has(id)) return;
-    activeGuestId = id; layout = 'single'; relayout(); saveConfig(); sendState();
+  ipcMain.on('select-holder', (_e, id) => {
+    const holder = holderById(id);
+    if (holder?.activeWindowId) activateWindow(holder, holder.activeWindowId);
   });
   ipcMain.on('add-window', () => {
-    const guest = guests.get(activeGuestId);
-    if (guest) createWindow(guest);
+    const holder = focusedHolder();
+    if (!holder) return;
+    const winId = createWindow(holder);
+    activateWindow(holder, winId);
   });
-  ipcMain.on('close-window', (_e, winId) => closeWindow(activeGuestId, winId));
+  ipcMain.on('close-window', (_e, winId) => closeWindow(focusedHolderId, winId));
   ipcMain.on('select-window', (_e, winId) => {
-    const guest = guests.get(activeGuestId);
-    if (!guest || !guest.windows.has(winId)) return;
-    guest.activeWindowId = winId; layout = 'single';
-    relayout(); saveConfig(); sendState();
+    const holder = focusedHolder();
+    if (holder) activateWindow(holder, winId);
   });
   ipcMain.on('toggle-supervisor', () => {
     supervisorVisible = !supervisorVisible;
+    if (!supervisorVisible && focusedHolderId === 'supervisor' && activeGuestId) {
+      focusedHolderId = activeGuestId;
+    }
     relayout(); saveConfig(); sendState();
   });
   ipcMain.on('toggle-layout', () => { layout = layout === 'single' ? 'grid' : 'single'; relayout(); sendState(); });
-  ipcMain.on('navigate', (_e, input) => { const url = normalizeUrl(input); if (url) activeWindowContents()?.loadURL(url); });
+  ipcMain.on('set-toolbar-expanded', (_e, expanded) => {
+    toolbarExpanded = !!expanded;
+    relayout(); saveConfig(); sendState();
+  });
+  ipcMain.on('navigate', (_e, input) => {
+    const url = normalizeUrl(input);
+    if (url) focusedWindowContents()?.loadURL(url);
+  });
   ipcMain.on('nav-action', (_e, action) => {
-    const wc = activeWindowContents(); if (!wc) return;
+    const wc = focusedWindowContents(); if (!wc) return;
     const history = wc.navigationHistory;
-    if (action === 'back') (history ? history.goBack() : wc.canGoBack() && wc.goBack());
-    if (action === 'forward') (history ? history.goForward() : wc.canGoForward() && wc.goForward());
+    if (action === 'back') history?.goBack();
+    if (action === 'forward') history?.goForward();
     if (action === 'reload') wc.reload();
   });
   ipcMain.on('choose-extension', async () => {
@@ -549,8 +783,10 @@ app.whenReady().then(() => {
     await applyExtensionEverywhere(true);
   });
   ipcMain.on('rescan-extensions', () => { scanInstalledExtensions(); sendState(); });
-  ipcMain.on('open-extension-ui', () => openExtensionUiInActiveGuest());
-  ipcMain.on('open-supervisor-extension-ui', () => openExtensionUiInSupervisor());
+  ipcMain.on('toggle-extension-popup', () => {
+    const holder = focusedHolder();
+    if (holder) toggleExtensionPopup(holder);
+  });
   ipcMain.on('write-diagnostic', () => { try { writeDiagnosticReport(); } catch { /* status stays */ } });
 });
 app.on('window-all-closed', () => app.quit());
