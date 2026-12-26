@@ -145,7 +145,7 @@ function readManifest(dir) {
 }
 
 async function loadExtensionIntoHolder(holder) {
-  if (!extensionPath) { holder.extensionStatus = '확장 미선택'; holder.extensionId = null; sendState(); return; }
+  if (!extensionPath) { holder.extensionStatus = 'No extension selected'; holder.extensionId = null; sendState(); return; }
   try {
     const ses = session.fromPartition(holder.partition);
     const api = ses.extensions || ses;
@@ -154,13 +154,13 @@ async function loadExtensionIntoHolder(holder) {
       .find(e => e.path === extensionPath);
     if (existing && api.removeExtension) api.removeExtension(existing.id);
     const loader = api.loadExtension && api.loadExtension.bind(api);
-    if (!loader) throw new Error('확장 로딩 API 없음');
+    if (!loader) throw new Error('Extension loading API unavailable');
     const ext = await loader(extensionPath, { allowFileAccess: true });
     holder.extensionId = ext.id;
-    holder.extensionStatus = `확장 로딩됨: ${ext.name} (${ext.version})`;
+    holder.extensionStatus = `Extension loaded: ${ext.name} (${ext.version})`;
   } catch (e) {
     holder.extensionId = null;
-    holder.extensionStatus = `확장 실패: ${e.message}`;
+    holder.extensionStatus = `Extension failed: ${e.message}`;
   }
   sendState();
 }
@@ -170,7 +170,7 @@ async function applyExtensionEverywhere(reloadPages) {
   saveConfig();
   const holders = [...(supervisor ? [supervisor] : []), ...guests.values()];
   for (const holder of holders) {
-    holder.extensionStatus = '확장 로딩 중';
+    holder.extensionStatus = 'Loading extension…';
     await loadExtensionIntoHolder(holder);
     if (!reloadPages) continue;
     if (holder === supervisor) supervisor.view.webContents.reload();
@@ -195,8 +195,8 @@ function extensionUiUrl(holder) {
   const uiPath = extensionUiPath(extensionManifest);
   if (!holder.extensionId || !uiPath) {
     holder.extensionStatus = !holder.extensionId
-      ? '확장이 로딩되지 않아 UI를 열 수 없음'
-      : '이 확장은 popup/options 페이지가 manifest에 없음';
+      ? 'Cannot open the UI because no extension is loaded'
+      : 'This extension has no popup/options page in its manifest';
     sendState();
     return null;
   }
@@ -228,40 +228,40 @@ function loadedExtensionsOf(holder) {
 
 function writeDiagnosticReport() {
   const lines = [];
-  lines.push('VBrowser 진단 리포트');
-  lines.push(`생성: ${new Date().toISOString()}`);
-  lines.push(`플랫폼: ${process.platform} ${os.release()} (${os.arch()})`);
+  lines.push('VBrowser diagnostic report');
+  lines.push(`Generated: ${new Date().toISOString()}`);
+  lines.push(`Platform: ${process.platform} ${os.release()} (${os.arch()})`);
   lines.push(`Electron: ${process.versions.electron} / Chrome: ${process.versions.chrome} / Node: ${process.versions.node}`);
   lines.push('');
-  lines.push(`선택된 확장 경로: ${extensionPath || '(없음)'}`);
+  lines.push(`Selected extension path: ${extensionPath || '(none)'}`);
   if (extensionManifest) {
     const m = extensionManifest;
     lines.push(`manifest: name=${resolveName(extensionPath, m)} version=${m.version} manifest_version=${m.manifest_version}`);
-    lines.push(`permissions: ${(m.permissions || []).join(', ') || '(없음)'}`);
-    lines.push(`host_permissions: ${(m.host_permissions || []).join(', ') || '(없음)'}`);
+    lines.push(`permissions: ${(m.permissions || []).join(', ') || '(none)'}`);
+    lines.push(`host_permissions: ${(m.host_permissions || []).join(', ') || '(none)'}`);
     lines.push(`background: ${JSON.stringify(m.background || null)}`);
-    lines.push(`확장 UI 페이지: ${extensionUiPath(m) || '(없음)'}`);
-    lines.push(`content_scripts: ${(m.content_scripts || []).length}개`);
+    lines.push(`Extension UI page: ${extensionUiPath(m) || '(none)'}`);
+    lines.push(`content_scripts: ${(m.content_scripts || []).length}`);
   }
   lines.push('');
   if (supervisor) {
-    lines.push(`[총괄 패널] partition=${supervisor.partition} 표시=${supervisorVisible}`);
-    lines.push(`  상태: ${supervisor.extensionStatus}`);
-    lines.push(`  현재 URL: ${supervisor.view.webContents.getURL()}`);
-    lines.push(`  세션에 로딩된 확장: ${loadedExtensionsOf(supervisor).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(없음)'}`);
+    lines.push(`[Supervisor panel] partition=${supervisor.partition} visible=${supervisorVisible}`);
+    lines.push(`  Status: ${supervisor.extensionStatus}`);
+    lines.push(`  Current URL: ${supervisor.view.webContents.getURL()}`);
+    lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(supervisor).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
     lines.push('');
   }
   for (const [id, g] of guests) {
-    lines.push(`[${g.name}] id=${id} partition=${g.partition} 창 ${g.windows.size}개`);
-    lines.push(`  상태: ${g.extensionStatus}`);
-    lines.push(`  세션에 로딩된 확장: ${loadedExtensionsOf(g).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(없음)'}`);
+    lines.push(`[${g.name}] id=${id} partition=${g.partition} windows=${g.windows.size}`);
+    lines.push(`  Status: ${g.extensionStatus}`);
+    lines.push(`  Extensions loaded in session: ${loadedExtensionsOf(g).map(e => `${e.name} ${e.version} (${e.id})`).join('; ') || '(none)'}`);
     for (const [winId, w] of g.windows) {
-      const mark = winId === g.activeWindowId ? ' (활성)' : '';
-      lines.push(`  - ${winId}${mark}: ${w.view.webContents.getTitle() || '(제목 없음)'} · ${w.view.webContents.getURL()}`);
+      const mark = winId === g.activeWindowId ? ' (active)' : '';
+      lines.push(`  - ${winId}${mark}: ${w.view.webContents.getTitle() || '(no title)'} · ${w.view.webContents.getURL()}`);
     }
   }
   lines.push('');
-  lines.push(`자동 탐지된 확장 후보 ${candidates.length}개:`);
+  lines.push(`Auto-detected extension candidates (${candidates.length}):`);
   for (const c of candidates) {
     lines.push(`  - ${c.name} ${c.version} · ${c.browser}/${c.profile} · ${c.path}`);
   }
@@ -281,7 +281,7 @@ async function createSupervisor(savedUrl) {
   }});
   supervisor = {
     view, partition,
-    extensionStatus: '확장 확인 중', extensionId: null,
+    extensionStatus: 'Checking extension…', extensionId: null,
     lastUrl: savedUrl || null,
   };
   win.contentView.addChildView(view);
@@ -356,7 +356,7 @@ async function createGuest(saved, activate = true) {
   const guest = {
     name: saved?.name || `VB ${number}`,
     partition: `persist:${id}`,
-    extensionStatus: '확장 확인 중', extensionId: null,
+    extensionStatus: 'Checking extension…', extensionId: null,
     windows: new Map(), activeWindowId: null,
     nextWindowNumber: saved?.nextWindowNumber || 1,
   };
@@ -448,7 +448,7 @@ function sendState() {
     supervisor: supervisor ? {
       partition: supervisor.partition,
       extensionStatus: supervisor.extensionStatus,
-      title: supervisor.view.webContents.getTitle() || '총괄',
+      title: supervisor.view.webContents.getTitle() || 'Supervisor',
       url: supervisor.view.webContents.getURL(),
     } : null,
     candidates: candidates.map(c => ({
@@ -535,7 +535,7 @@ app.whenReady().then(() => {
   });
   ipcMain.on('choose-extension', async () => {
     const result = await dialog.showOpenDialog(win, {
-      title: '압축 해제된 확장 폴더 선택 (manifest.json이 있는 폴더)',
+      title: 'Choose an unpacked extension folder (the folder containing manifest.json)',
       properties: ['openDirectory'],
     });
     if (result.canceled || !result.filePaths[0]) return;

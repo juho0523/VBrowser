@@ -1,16 +1,16 @@
-# 로드맵
+# Roadmap
 
-## 지금: Electron 시작(試作)
+## Now: Electron prototype
 
-- v0.4: 총괄 패널 + VB 그룹 + VB 안 창 여러 개 + 확장 자동탐지/로딩/진단.
-- 다음 검증: 사용자 PC에서 Muse 확장이 총괄/VB에서 실제로 도는지 확인.
+- v0.4: supervisor panel + VB groups + multiple windows per VB + extension auto-detection/loading/diagnostics.
+- The app runs on the user's PC. Next validation: whether the Muse extension really works in the supervisor panel and inside VBs.
 
-## 검증 결과에 따라
+## Depending on validation
 
-- **확장이 동작하면**: Electron으로 계속 개발. 총괄 제어 인터페이스, VB 관리 기능(이름/복제/초기화), 브라우저 기본 기능(히스토리/북마크/다운로드) 순으로 확장.
-- **확장이 안 되면**: Chromium 포크 검토. 확장 호환은 확실하지만 보안 업데이트 유지 부담이 크다. 대안으로 기존 Chromium 브라우저 프로필을 호스트가 관리하는 구조도 후보.
+- **If the extension works**: keep building on Electron, in this order — supervisor control interface, VB management (rename/clone/reset), browser basics (history/bookmarks/downloads).
+- **If it doesn't**: evaluate a Chromium fork. Extension compatibility is guaranteed there, but tracking security updates is a real maintenance cost. Managing existing Chromium browser profiles from the host is another candidate.
 
-## 장기
+## Long term
 
-- 총괄 Muse가 모든 VB를 총괄하고, VB별 Muse가 자기 그룹만 담당하는 운용.
-- 폰에서 총괄만 보는 원격 제어는 이후 검토.
+- The supervisor Muse oversees all VBs while each VB's Muse handles only its own group.
+- Remote control from a phone, showing only the supervisor, is a later consideration.

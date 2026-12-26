@@ -1,14 +1,15 @@
-# 결정 기록
+# Decision log
 
 ## 2026-12-23
 
-- 프로젝트 이름은 **VBrowser**. VM처럼 브라우저 안에 게스트 브라우저를 여러 개 켜는 구조.
-- 대시보드 앱이 아니라 실제 브라우저를 만든다.
-- 핵심 의도: 각 VB에 Muse 브라우저 확장을 따로 설치하고 호스트에서 통합 관리. 아키텍처 선정 1순위 기준은 확장 호환성.
-- 일단 Electron으로 시작(試作)하고, 쓸만하면 Chromium 포크로 간다.
+- The project is named **VBrowser**: a VM-like structure where several guest browsers run inside one host.
+- Build a real browser, not a dashboard app.
+- Core intent: install the Muse browser extension separately in each VB and manage them centrally from the host. Extension compatibility is the top architecture criterion.
+- Start with an Electron prototype; move to a Chromium fork if it proves useful.
 
 ## 2026-12-26
 
-- 계층 확정: 총괄 Muse(상시 창) > VB 그룹 > 창 여러 개.
-- 총괄 Muse는 모든 VB 접근 가능, VB 안의 Muse는 자기 VB 창만 조작.
-- GitHub 공개 레포로 관리하고 docs를 확실히 유지한다. 사용자 PC는 pull만 받아 쓴다.
+- Hierarchy fixed: supervisor Muse (always-present panel) > VB group > several windows.
+- The supervisor Muse can access all VBs; the Muse inside a VB operates only that VB's windows.
+- Managed in a public GitHub repository with docs kept up to date. The user's PC only pulls.
+- The project is developed in English: docs, UI, and code-facing text.

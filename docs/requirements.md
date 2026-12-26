@@ -1,20 +1,20 @@
-# 요건
+# Requirements
 
-## 핵심
+## Core
 
-- [x] VB를 그룹 단위로 추가/삭제할 수 있다.
-- [x] VB마다 세션이 격리된다 (쿠키·로그인·스토리지).
-- [x] VB 안에 창을 여러 개 띄울 수 있다 (새 창 추가/선택/닫기).
-- [x] 전체를 총괄하는 창(총괄 패널)이 상시 떠 있다.
-- [x] 각 VB와 총괄 패널에 Muse 확장을 따로 로딩할 수 있다.
-- [x] 설치된 브라우저(Chrome/Edge/Brave)의 확장을 자동으로 찾아 목록으로 보여준다.
-- [x] 확장 UI를 총괄/VB 안에서 열 수 있다.
-- [x] 앱 재시작 시 VB·창·세션·확장 경로가 복원된다.
-- [ ] Muse 확장이 Electron 게스트에서 실제로 동작하는지 검증 (사용자 PC 테스트).
-- [ ] 총괄 Muse가 VB들을 조작할 수 있는 호스트 제어 인터페이스.
-- [ ] VB 이름 변경, VB 복제, 세션 초기화.
+- [x] Add/delete VBs as group units.
+- [x] Each VB's session is isolated (cookies, logins, storage).
+- [x] A VB can hold several windows (add/select/close).
+- [x] An always-present supervisor panel oversees the whole.
+- [x] The Muse extension can be loaded separately into each VB and the supervisor panel.
+- [x] Extensions installed in Chrome/Edge/Brave are auto-detected and listed.
+- [x] The extension UI can be opened inside the supervisor panel and inside a VB.
+- [x] VBs, windows, sessions, and the extension path are restored on restart.
+- [ ] Verify the Muse extension actually works inside an Electron guest (user PC test).
+- [ ] Host control interface so the supervisor Muse can operate VBs.
+- [ ] Rename a VB, clone a VB, reset a session.
 
-## 비목표 (현재)
+## Non-goals (for now)
 
-- 브라우저 엔진을 처음부터 만드는 것.
-- 승인 카드를 대신 눌러주는 자동화. 플랫폼 승인 절차 우회는 하지 않는다.
+- Building a browser engine from scratch.
+- Automating platform approval cards on the user's behalf. Approval flows are not bypassed.

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>VBrowser Host</title>
@@ -29,27 +29,27 @@
     <span class="row-label">VB</span>
     <span class="row" id="chips"></span>
     <span class="spacer"></span>
-    <button id="supervisor-toggle" title="왼쪽 총괄 패널 보이기/숨기기">총괄 패널</button>
-    <button id="layout">전부 보기</button>
+    <button id="supervisor-toggle" title="Show/hide the supervisor panel on the left">Supervisor</button>
+    <button id="layout">Show all</button>
   </div>
   <div class="row">
-    <span class="row-label">창</span>
+    <span class="row-label">Win</span>
     <span class="row" id="window-chips"></span>
   </div>
   <div class="row">
     <button id="back">←</button>
     <button id="forward">→</button>
     <button id="reload">⟳</button>
-    <input id="address" placeholder="주소 입력 (활성 VB의 활성 창으로 이동)">
+    <input id="address" placeholder="Enter an address (opens in the active window of the active VB)">
   </div>
   <div class="row">
-    <select id="detected" title="설치된 브라우저에서 찾은 확장 프로그램"></select>
-    <button id="load-detected">이 확장 불러오기</button>
-    <button id="rescan" title="확장 다시 찾기">↻</button>
-    <button id="extension">폴더 직접 선택</button>
-    <button id="open-ui" title="활성 VB 안에 새 창으로 확장 UI 페이지 열기">확장 UI 열기 (VB)</button>
-    <button id="open-supervisor-ui" title="총괄 패널 안에서 확장 UI 페이지 열기">확장 UI 열기 (총괄)</button>
-    <button id="diagnostic" title="진단 리포트를 다운로드 폴더에 저장">진단 저장</button>
+    <select id="detected" title="Extensions found in installed browsers"></select>
+    <button id="load-detected">Load this extension</button>
+    <button id="rescan" title="Rescan extensions">↻</button>
+    <button id="extension">Choose folder…</button>
+    <button id="open-ui" title="Open the extension UI page in a new window inside the active VB">Extension UI (VB)</button>
+    <button id="open-supervisor-ui" title="Open the extension UI page inside the supervisor panel">Extension UI (Supervisor)</button>
+    <button id="diagnostic" title="Save a diagnostic report to the Downloads folder">Save diagnostics</button>
   </div>
   <div class="row"><span class="status" id="status"></span></div>
 <script>
@@ -74,7 +74,7 @@
     if (!state.candidates.length) {
       const opt = document.createElement('option');
       opt.value = '';
-      opt.textContent = '설치된 브라우저에서 확장을 못 찾음 (폴더 직접 선택 사용)';
+      opt.textContent = 'No extensions found in installed browsers (use Choose folder)';
       detectedEl.appendChild(opt);
     }
     for (const c of state.candidates) {
@@ -115,7 +115,7 @@
     chipsEl.innerHTML = '';
     for (const guest of state.guests) {
       chipsEl.appendChild(chip(
-        `${guest.name} (창 ${guest.windows.length})`,
+        `${guest.name} (${guest.windows.length} windows)`,
         `${guest.partition} · ${guest.extensionStatus}`,
         guest.id === state.activeGuestId,
         () => window.host.selectGuest(guest.id),
@@ -123,12 +123,12 @@
       ));
     }
     const addGuest = document.createElement('button');
-    addGuest.textContent = '+ VB 추가';
+    addGuest.textContent = '+ Add VB';
     addGuest.onclick = () => window.host.addGuest();
     chipsEl.appendChild(addGuest);
 
     supervisorToggleBtn.className = state.supervisorVisible ? 'toggled' : '';
-    layoutBtn.textContent = state.layout === 'grid' ? '하나만 보기' : '전부 보기';
+    layoutBtn.textContent = state.layout === 'grid' ? 'Show one' : 'Show all';
 
     // Window chips of the active VB
     windowChipsEl.innerHTML = '';
@@ -146,7 +146,7 @@
         windowChipsEl.appendChild(el);
       }
       const addWindow = document.createElement('button');
-      addWindow.textContent = '+ 새 창';
+      addWindow.textContent = '+ New window';
       addWindow.onclick = () => window.host.addWindow();
       windowChipsEl.appendChild(addWindow);
     }
@@ -159,10 +159,10 @@
       backBtn.disabled = !activeWindow.canGoBack;
       forwardBtn.disabled = !activeWindow.canGoForward;
       statusEl.textContent =
-        `총괄: ${state.supervisor?.extensionStatus || '-'} · ` +
+        `Supervisor: ${state.supervisor?.extensionStatus || '-'} · ` +
         `${active.name}/${activeWindow.id} · ${active.partition} · ${active.extensionStatus}` +
         (state.extensionPath ? ` · ${state.extensionPath}` : '') +
-        (state.diagnosticPath ? ` · 진단 저장됨: ${state.diagnosticPath}` : '');
+        (state.diagnosticPath ? ` · Diagnostics saved: ${state.diagnosticPath}` : '');
       statusEl.title = statusEl.textContent;
     }
   }

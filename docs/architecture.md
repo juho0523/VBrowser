@@ -1,34 +1,70 @@
-# 아키텍처
+# Architecture
 
-## 계층
+## The mental model
 
-| 층 | 역할 | 세션 |
+Think of VBrowser as a tiny hypervisor for browsers. The **host shell** is the hypervisor: it creates, arranges, and destroys guest browsers. Each **VB** (virtual browser) is a guest: a group of windows that share one isolated session, like one browser profile. Above the guests sits the **supervisor panel**, an always-present window with its own session where the supervising Muse lives.
+
+```
+┌─ Host shell (Electron main process + toolbar) ─────────────────┐
+│  ┌─ Supervisor panel ─┐  ┌─ VB 1 ──────────┐  ┌─ VB 2 ──────┐  │
+│  │ own session        │  │ session guest-1 │  │ session …   │  │
+│  │ Muse extension   │  │ Muse extension│  │ Muse ext. │  │
+│  │                    │  │ Window 1        │  │ Window 1    │  │
+│  │                    │  │ Window 2        │  │             │  │
+│  └────────────────────┘  └─────────────────┘  └─────────────┘  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+## Layers
+
+| Layer | Role | Session |
 |---|---|---|
-| 호스트 셸 | VB 생성·삭제·배치, 확장 로딩, 상태 표시 | — |
-| 총괄 패널 | 전체 흐름을 잡는 총괄 Muse 상주 창 | `persist:supervisor` |
-| VB (게스트 그룹) | 격리된 브라우저 그룹, Muse 확장 로딩 | `persist:guest-N` |
-| 창 | VB 안의 개별 페이지 | VB 세션 공유 |
+| Host shell | Creates/deletes/arranges VBs, loads extensions, shows status | — |
+| Supervisor panel | Always-present home of the supervisor Muse | `persist:supervisor` |
+| VB (guest group) | Isolated browser group with its own Muse extension instance | `persist:guest-N` |
+| Window | An individual page inside a VB | Shares the VB session |
 
-## 핵심 개념
+## Components
 
-- **세션 파티션**: Electron `session.fromPartition()`으로 VB마다 쿠키·로그인·스토리지를 분리한다. `persist:` 접두사로 앱 재시작 후에도 세션이 유지된다.
-- **호스트도 자기 세션을 가진다**: 총괄 패널은 VB들과 격리된 자기 파티션을 쓴다.
-- **확장은 세션별로 로딩된다**: 같은 확장을 총괄과 각 VB 세션에 각각 로딩하므로, 확장 인스턴스도 VB마다 따로 돈다.
-- **새 창은 같은 VB 안에 열린다**: `window.open`/`target=_blank`를 가로채 같은 VB의 새 창으로 연다. 다른 VB 세션으로 새지 않는다.
+- **`main.js`** — the host shell's main process. Owns every `WebContentsView` (supervisor, VB windows, toolbar), session partitions, extension detection/loading, layout, state persistence, and the diagnostic report.
+- **`toolbar.html`** — the host UI: VB chips, window chips, address bar, extension picker, status line. It holds no state of its own; it renders what the main process sends.
+- **`preload.js`** — the narrow IPC bridge between the toolbar and the main process. Guest pages and the supervisor panel get no preload and no Node access.
 
-## 권한 범위 (목표)
+## Sessions and isolation
 
-- 총괄 Muse: 모든 VB 접근 가능.
-- VB 안의 Muse: 자기 VB의 창들만 조작 가능. VB끼리는 세션 격리로 서로 접근 불가.
-- 총괄이 VB를 조작하는 통로는 호스트가 여는 제어 인터페이스(API/MCP)로 구현 예정. 확장끼리 직접 통신하지 않는다.
+- Each VB and the supervisor get a session via Electron's `session.fromPartition()`. The `persist:` prefix keeps cookies, logins, and storage across app restarts.
+- Isolation is by partition: nothing logged in inside one VB is visible to another VB or to the supervisor.
+- Windows inside one VB share that VB's partition, so they behave like tabs of one browser profile.
+- `window.open` / `target=_blank` from a guest page is intercepted and opened as a new window **in the same VB**, so pages never leak into another VB's session. Links from the supervisor stay inside the supervisor panel.
 
-## 기술 선택
+## Extension model
 
-- 엔진은 Chromium, 셸은 Electron(JS)으로 시작한다.
-- Electron 제한: Chrome 확장 API 일부만 지원, 스토어 확장 완전 호환은 비목표, 압축 해제된 확장만 로딩 가능. 탭·히스토리·북마크 같은 브라우저 기본 기능은 직접 만들어야 한다.
-- 쓸만하다고 판단되면 Chromium 포크로 옮겨 확장 호환과 브라우저 기능을 완성한다. 포크는 보안 업데이트를 계속 따라가야 하는 유지 부담이 있다.
+- The same extension is loaded **separately into each session** (supervisor + every VB), so each VB runs its own extension instance with its own storage and login.
+- On launch the host scans Chrome/Edge/Brave profiles for installed extensions and offers them in the toolbar; an unpacked extension folder can also be chosen manually.
+- Extension compatibility is the top architecture criterion: the point of a VB is that its Muse extension works inside it. Electron implements only part of the Chrome extension API, so this is the main thing being validated.
 
-## 보안 메모
+## Control and permissions
 
-- 모든 VB 세션이 호스트 앱 안에 모이므로, 앱 잠금·세션 데이터 보호·Electron 보안 업데이트가 중요하다.
-- 비밀번호는 저장하지 않는다. 로그인은 각 VB 세션 안에서 직접 한다.
+Current state (v0.4): the supervisor panel and the VBs are isolated from each other. The supervisor Muse can see its own panel only; it cannot yet operate other VBs.
+
+Target model:
+
+- The Muse inside a VB operates only that VB's windows. VBs cannot reach each other; session isolation enforces this.
+- The supervisor Muse can access all VBs — but **through a host-provided control interface** (API/MCP), never by extensions talking to each other directly. The host main process already holds references to every window's `webContents`, so the interface can expose operations such as listing VBs/windows, opening windows and URLs, taking screenshots, and sending input, scoped to the supervisor only.
+- Building that control interface is the next major step (see [Roadmap](roadmap.md)).
+
+## State and persistence
+
+VBs, their windows and last URLs, the supervisor panel's URL and visibility, the layout mode, and the chosen extension path are saved to a config file and restored on restart. Session data itself persists through the `persist:` partitions.
+
+## Technology choices
+
+- Engine: Chromium. Shell: Electron (JavaScript) to start.
+- Electron limits: partial Chrome extension API support, no full Web Store extension compatibility, unpacked extensions only, and browser basics (tabs, history, bookmarks, downloads) must be built by hand.
+- If the prototype proves useful, move to a Chromium fork for full extension compatibility and browser features. The cost of a fork is continuously tracking Chromium security updates.
+
+## Security notes
+
+- Every VB session lives inside one host app, so app locking, session-data protection, and Electron security updates matter.
+- Passwords are never stored by the host. Logins happen inside each VB session directly.
+- The future supervisor control interface must be reachable only from the supervisor, not from guest pages.
