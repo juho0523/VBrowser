@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('host', {
   toggleSupervisor: () => ipcRenderer.send('toggle-supervisor'),
   toggleLayout: () => ipcRenderer.send('toggle-layout'),
   toggleSplit: () => ipcRenderer.send('toggle-split'),
+  toggleDetach: (holderId) => ipcRenderer.send('toggle-detach', holderId),
   sendToSplitPane: (holderId, winId) => ipcRenderer.send('send-to-split-pane', holderId, winId),
   focusSplitPane: (index) => ipcRenderer.send('focus-split-pane', index),
   resizeSplit: (delta) => ipcRenderer.send('resize-split', delta),
@@ -24,6 +25,10 @@ contextBridge.exposeInMainWorld('host', {
   resizeSupervisor: (delta) => ipcRenderer.send('resize-supervisor', delta),
   resizeExtensionPanel: (delta) => ipcRenderer.send('resize-extension-panel', delta),
   closeExtensionPanel: () => ipcRenderer.send('close-extension-panel'),
+  find: (text, forward) => ipcRenderer.send('find', text, forward),
+  closeFind: () => ipcRenderer.send('find-close'),
+  shortcut: (action) => ipcRenderer.send('shortcut', action),
   onState: (callback) => ipcRenderer.on('state', (_e, state) => callback(state)),
   onFocusAddress: (callback) => ipcRenderer.on('focus-address', () => callback()),
+  onFocusFind: (callback) => ipcRenderer.on('focus-find', () => callback()),
 });

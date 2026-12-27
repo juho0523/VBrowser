@@ -62,10 +62,18 @@ The mapping the extension experiences:
 | Chrome concept | VBrowser equivalent |
 |---|---|
 | Browser profile | One holder (supervisor or VB) with its own session partition |
+| Window | One holder (`windowId` 1 = supervisor, 1+N = VB N) |
 | Tab | One window inside a holder |
 | Tab group | One holder (`groupId` 0 = supervisor, N = VB N) |
-| Side panel | Host overlay anchored to the focused holder |
+| Last-focused window | The focused holder |
+| Side panel | Docked host panel labeled with its holder |
 | Extension install | Same unpacked extension loaded once per session |
+
+The holder = window mapping is what lets the supervisor extension tell the
+VBs apart and target one (`tabs.create({windowId})`); unspecified tab
+creation goes to the focused holder, like a new tab in Chrome's
+last-focused window. Each holder window has its own active tab. A VB
+extension only ever sees its own holder window.
 
 ## Components
 
@@ -87,8 +95,14 @@ The mapping the extension experiences:
   holder share the holder's session, like tabs in one profile.
 - Isolation is by partition: cookies, logins, and storage never cross
   holders, and survive restarts via the `persist:` prefix.
-- `window.open` / `target=_blank` is intercepted and opened as a new window
-  in the **same** holder, so a page can never leak into another session.
+- `window.open` / `target=_blank` / Ctrl+click: Electron creates the child
+  window in the same session and the host adopts its webContents as a new
+  window in the **same** holder, so a page can never leak into another
+  session and `window.opener` / "open about:blank then set location" keep
+  working. Background dispositions do not steal focus.
+- Load failures show a host error page with Retry (the failed URL stays in
+  the address bar and in `chrome.tabs`); about:blank and the error page are
+  never persisted as the restored URL.
 - The **focused holder** drives the toolbar: address bar, navigation,
   window chips, and the Extension button all act on it.
 
@@ -106,6 +120,21 @@ Panes and ratio persist in config; closing a pane's window or holder
 refills the pane or exits split. Layout is purely host-side placement of
 `WebContentsView`s — the extension tab model is unchanged.
 
+### Detached VB windows (OS-level)
+
+The primary way to put two VBs side by side is OS windows, like two Chrome
+windows snapped on Windows: a VB can detach into its own `BrowserWindow`
+(toolbar **Detach**, Ctrl+Shift+D, or View menu) with its own toolbar and
+address bar, and be moved/resized/snapped independently. The supervisor
+stays in the host window. Detaching moves the holder's `WebContentsView`s
+to the new window (same session, same extension copy); closing the
+detached window re-docks the VB instead of closing it. Toolbar IPC is
+sender-aware, so each window's address bar/navigation/window chips act on
+its own holder, and the extension side panel opens in the holder's current
+window. Detached state and bounds persist in config and are restored on
+launch. A detached VB leaves the main window's grid/split candidate pool
+until it docks back.
+
 ## How control flows
 
 ### Supervisor sees and drives VBs
@@ -116,13 +145,15 @@ refills the pane or exits split. Layout is purely host-side placement of
    extension therefore sees all windows as `chrome.tabs`, each tagged with
    `groupId` = its holder.
 3. Library callbacks map extension intent back to host actions:
-   - `chrome.tabs.create` — VB extension: new window in its VB.
-     Supervisor extension: new window in the active VB.
+   - `chrome.tabs.create` — `windowId` targets that holder; otherwise the
+     focused holder in scope (a VB extension always stays in its VB).
    - `chrome.tabs.update({active: true})` — focus that holder and window.
    - `chrome.tabs.remove` — close the window (last window resets to the
      start page instead of destroying the holder).
    - `chrome.windows.create` — supervisor: new VB. VB: new window.
-   - `chrome.windows.remove` — no-op; there is one host window.
+   - `chrome.windows.update({focused: true})` — focus that holder.
+   - `chrome.windows.remove` — closing a VB window closes that VB; the
+     supervisor window is the host and cannot be closed from an extension.
 
 ### Shim APIs (sidePanel, tabGroups, debugger, …)
 

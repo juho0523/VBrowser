@@ -4,12 +4,45 @@
   },
   "description": "VBrowser Electron prototype: supervisor browser plus VB groups, each holding multiple windows on its own session, per-session extension loading with chrome.tabs and compatibility shims, auto-detection and diagnostics",
   "devDependencies": {
-    "electron": "^44.1.0"
+    "electron": "^44.1.0",
+    "electron-builder": "^24.13.3"
   },
   "main": "main.js",
   "name": "vbrowser-electron",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
   },
-  "version": "0.8.0"
+  "version": "0.9.0",
+  "build": {
+    "appId": "com.example.vbrowser",
+    "productName": "VBrowser",
+    "files": [
+      "main.js",
+      "toolbar.html",
+      "preload.js",
+      "extension-compat-preload.js",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.productivity"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Network"
+    }
+  }
 }

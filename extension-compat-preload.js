@@ -186,6 +186,9 @@
         goBack: (...a) => call('tabs', 'goBack', a),
         goForward: (...a) => call('tabs', 'goForward', a),
         duplicate: (...a) => call('tabs', 'duplicate', a),
+        move: (...a) => call('tabs', 'move', a),
+        getZoom: (...a) => call('tabs', 'getZoom', a),
+        setZoom: (...a) => call('tabs', 'setZoom', a),
         group: (...a) => call('tabs', 'group', a),
         ungroup: (...a) => call('tabs', 'ungroup', a),
         onCreated: mergedEvent('tabs', 'onCreated', nativeTabs.onCreated),
@@ -217,10 +220,10 @@
       create: (...a) => call('windows', 'create', a),
       update: (...a) => call('windows', 'update', a),
       remove: (...a) => call('windows', 'remove', a),
-      onCreated: mergedEvent('windows', 'onCreated', nativeWindows?.onCreated),
-      onRemoved: mergedEvent('windows', 'onRemoved', nativeWindows?.onRemoved),
-      onFocusChanged: nativeWindows?.onFocusChanged,
-      onBoundsChanged: nativeWindows?.onBoundsChanged,
+      onCreated: event('windows', 'onCreated'),
+      onRemoved: event('windows', 'onRemoved'),
+      onFocusChanged: event('windows', 'onFocusChanged'),
+      onBoundsChanged: event('windows', 'onBoundsChanged'),
     };
     if (!define('windows', windowsShim) && nativeWindows) {
       try {

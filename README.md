@@ -30,6 +30,17 @@ npm install
 npm start
 ```
 
+Two VBs side by side: focus a VB and press **Detach** (Ctrl+Shift+D) to
+give it its own OS window with its own toolbar, then snap the windows like
+two Chrome windows. Closing the detached window docks the VB back.
+In-window split view is also available: toolbar **Split** button or
+Ctrl+Shift+S; Alt+click / right-click a chip sends it to the other pane.
+Find is Ctrl+F, zoom is Ctrl +/-/0, reopen-closed is Ctrl+Shift+T.
+
+For an installable build instead of `npm start`, see
+[Development](docs/development.md#packaging-installable-app)
+(`npm run dist`; build the Windows installer on Windows).
+
 ## Testing the extension
 
 1. On launch, the app auto-detects extensions installed in Chrome/Edge/Brave. Open **Extensions** in the toolbar to pick one.

@@ -39,6 +39,17 @@
   }
   #picker-row { display: none; }
   body.expanded #picker-row { display: flex; }
+  body.detached #add-guest, body.detached #layout, body.detached #split,
+  body.detached #supervisor-toggle, body.detached #picker-toggle,
+  body.detached #diagnostic, body.detached #picker-row { display: none; }
+  #find-row { display: none; }
+  body.finding #find-row { display: flex; }
+  #find-input { flex: 1; min-width: 0; background: #101016; color: #eee; border: 1px solid #444452; border-radius: 6px; padding: 4px 9px; font-size: 12.5px; height: 26px; outline: none; }
+  #find-input:focus { border-color: #4a5cff; }
+  #find-count { font-size: 11.5px; color: #999; flex: none; min-width: 64px; text-align: center; }
+  .chip img.favicon { width: 14px; height: 14px; flex: none; border-radius: 3px; }
+  .chip .spinner { width: 10px; height: 10px; flex: none; border-radius: 50%; border: 2px solid #55556a; border-top-color: #eee; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -47,7 +58,8 @@
     <button id="add-guest">+ VB</button>
     <span class="spacer"></span>
     <button id="layout" title="Show every VB at once / show one VB">Show all</button>
-    <button id="split" title="Split view: two windows side by side (drag the divider). Alt+click or right-click a VB/window chip to send it to the other pane">Split</button>
+    <button id="detach" title="Open the focused VB in its own OS window (Ctrl+Shift+D); snap it beside this window like two Chrome windows">Detach</button>
+    <button id="split" title="Split view (Ctrl+Shift+S): two windows side by side, drag the divider. Alt+click or right-click a VB/window chip to send it to the other pane">Split</button>
     <button id="supervisor-toggle" title="Show/hide the supervisor panel">Supervisor</button>
     <button id="picker-toggle" title="Extension settings">Extensions</button>
     <button id="diagnostic" title="Save a diagnostic report to the Downloads folder">Diagnostics</button>
@@ -64,6 +76,13 @@
     <button id="reload" title="Reload">⟳</button>
     <input id="address" placeholder="Address">
     <button id="extension-popup" title="Open the extension popup for the focused browser">Extension</button>
+  </div>
+  <div class="row" id="find-row">
+    <input id="find-input" placeholder="Find in page">
+    <span id="find-count"></span>
+    <button id="find-prev" title="Previous match (Shift+Enter)">↑</button>
+    <button id="find-next" title="Next match (Enter)">↓</button>
+    <button id="find-close" title="Close find bar (Esc)">✕</button>
   </div>
   <div class="row" id="picker-row">
     <select id="detected" title="Extensions found in installed browsers"></select>
@@ -83,8 +102,12 @@
   const supervisorToggleBtn = document.getElementById('supervisor-toggle');
   const layoutBtn = document.getElementById('layout');
   const splitBtn = document.getElementById('split');
+  const detachBtn = document.getElementById('detach');
   const pickerToggleBtn = document.getElementById('picker-toggle');
   const extensionPopupBtn = document.getElementById('extension-popup');
+  const reloadBtn = document.getElementById('reload');
+  const findInput = document.getElementById('find-input');
+  const findCount = document.getElementById('find-count');
   let lastCandidateKey = null;
   let toolbarExpanded = false;
   let lastAddressKey = '';
@@ -128,6 +151,17 @@
       dot.className = 'dot';
       dot.title = 'Currently shown';
       el.appendChild(dot);
+    }
+    if (options.loading) {
+      const spinner = document.createElement('span');
+      spinner.className = 'spinner';
+      el.appendChild(spinner);
+    } else if (options.favIconUrl) {
+      const img = document.createElement('img');
+      img.className = 'favicon';
+      img.src = options.favIconUrl;
+      img.onerror = () => img.remove();
+      el.appendChild(img);
     }
     if (options.renameId && renamingId === options.renameId) {
       const input = document.createElement('input');
@@ -178,12 +212,25 @@
     if (!state) return;
     lastState = state;
     toolbarExpanded = state.toolbarExpanded;
-    document.body.className = toolbarExpanded ? 'expanded' : '';
+    document.body.className = (toolbarExpanded ? 'expanded ' : '') +
+      (state.findOpen ? 'finding ' : '') +
+      (state.detachedHolderId ? 'detached' : '');
+    findCount.textContent = state.findResult
+      ? (state.findResult.matches
+          ? `${state.findResult.activeMatchOrdinal} / ${state.findResult.matches}`
+          : 'No matches')
+      : '';
     pickerToggleBtn.className = toolbarExpanded ? 'toggled' : '';
     supervisorToggleBtn.className = state.supervisorVisible ? 'toggled' : '';
     layoutBtn.textContent = state.layout === 'grid' ? 'Show one' : 'Show all';
     splitBtn.className = state.layout === 'split' ? 'toggled' : '';
     splitBtn.textContent = state.layout === 'split' ? 'Unsplit' : 'Split';
+    const focusedForDetach = [...(state.supervisor ? [state.supervisor] : []), ...state.guests]
+      .find((h) => h.id === state.focusedHolderId);
+    detachBtn.textContent = focusedForDetach?.detached ? 'Dock' : 'Detach';
+    detachBtn.title = focusedForDetach?.detached
+      ? 'Dock this VB back into the main window (Ctrl+Shift+D)'
+      : 'Open the focused VB in its own OS window (Ctrl+Shift+D); snap it beside this window like two Chrome windows';
     const inSplitPane = (holderId, winId) => state.layout === 'split' &&
       (state.splitPanes || []).some((p) => p.holderId === holderId && (!winId || p.winId === winId));
 
@@ -223,7 +270,8 @@
             (inSplitPane(focused.id, w.id) ? 'visible' : ''),
           () => window.host.selectWindow(w.id),
           focused.windows.length > 1 ? () => window.host.closeWindow(w.id) : null,
-          { onSendToSplit: () => window.host.sendToSplitPane(focused.id, w.id) },
+          { onSendToSplit: () => window.host.sendToSplitPane(focused.id, w.id),
+            favIconUrl: w.favIconUrl, loading: w.loading },
         ));
       }
     }
@@ -242,14 +290,19 @@
       addressEl.placeholder = `Address — ${focused.name}`;
       backBtn.disabled = !activeWindow.canGoBack;
       forwardBtn.disabled = !activeWindow.canGoForward;
+      reloadBtn.textContent = activeWindow.loading ? '✕' : '⟳';
+      reloadBtn.title = activeWindow.loading ? 'Stop loading' : 'Reload (Ctrl+R)';
+      reloadBtn.dataset.loading = activeWindow.loading ? '1' : '';
       extensionPopupBtn.className =
         state.extensionPopupHolderId === focused.id ? 'toggled'
         : (!focused.extensionLoaded ? 'attention' : '');
       extensionPopupBtn.title = focused.extensionLoaded
         ? `Open the extension popup in ${focused.name} · ${focused.extensionStatus}`
         : `No extension loaded in ${focused.name} — click to choose one`;
+      const zoomPct = Math.round((focused.zoomFactor || 1) * 100);
       statusEl.textContent = state.notice ||
-        `${focused.name} · ${focused.extensionStatus}`;
+        `${focused.name} · ${focused.extensionStatus}` +
+        (zoomPct !== 100 ? ` · ${zoomPct}%` : '');
       statusEl.className = 'status' +
         (state.notice ? ' notice' : (focused.extensionError ? ' error' : ''));
       statusEl.title = `${focused.name} · ${focused.extensionStatus}` +
@@ -262,13 +315,24 @@
   document.getElementById('add-window').onclick = () => window.host.addWindow();
   backBtn.onclick = () => window.host.navAction('back');
   forwardBtn.onclick = () => window.host.navAction('forward');
-  document.getElementById('reload').onclick = () => window.host.navAction('reload');
+  reloadBtn.onclick = () =>
+    window.host.navAction(reloadBtn.dataset.loading ? 'stop' : 'reload');
+  findInput.addEventListener('input', () => window.host.find(findInput.value, true));
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') window.host.find(findInput.value, !e.shiftKey);
+    if (e.key === 'Escape') window.host.closeFind();
+  });
+  document.getElementById('find-next').onclick = () => window.host.find(findInput.value, true);
+  document.getElementById('find-prev').onclick = () => window.host.find(findInput.value, false);
+  document.getElementById('find-close').onclick = () => window.host.closeFind();
+  window.host.onFocusFind(() => { findInput.focus(); findInput.select(); });
   document.getElementById('choose-folder').onclick = () => window.host.chooseExtension();
   document.getElementById('rescan').onclick = () => window.host.rescanExtensions();
   document.getElementById('diagnostic').onclick = () => window.host.writeDiagnostic();
   supervisorToggleBtn.onclick = () => window.host.toggleSupervisor();
   layoutBtn.onclick = () => window.host.toggleLayout();
   splitBtn.onclick = () => window.host.toggleSplit();
+  detachBtn.onclick = () => window.host.toggleDetach(lastState?.focusedHolderId);
   pickerToggleBtn.onclick = () => window.host.setToolbarExpanded(!toolbarExpanded);
   extensionPopupBtn.onclick = () => window.host.toggleExtensionPopup();
   loadDetectedBtn.onclick = () => {
@@ -281,8 +345,28 @@
   });
   window.host.onFocusAddress(() => { addressEl.focus(); addressEl.select(); });
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === 'l') {
       e.preventDefault(); addressEl.focus(); addressEl.select();
+    } else if (mod && key === 'f') {
+      e.preventDefault(); window.host.shortcut('find');
+    } else if (mod && e.shiftKey && key === 'd') {
+      e.preventDefault(); window.host.shortcut('detach');
+    } else if (mod && e.shiftKey && key === 's') {
+      e.preventDefault(); window.host.shortcut('split');
+    } else if (mod && e.shiftKey && key === 't') {
+      e.preventDefault(); window.host.shortcut('reopen');
+    } else if (mod && (key === '=' || key === '+')) {
+      e.preventDefault(); window.host.shortcut('zoom-in');
+    } else if (mod && key === '-') {
+      e.preventDefault(); window.host.shortcut('zoom-out');
+    } else if (mod && key === '0') {
+      e.preventDefault(); window.host.shortcut('zoom-reset');
+    } else if (mod && key === 't') {
+      e.preventDefault(); window.host.shortcut('new-window');
+    } else if (mod && key === 'w') {
+      e.preventDefault(); window.host.shortcut('close-window');
     }
   });
 </script>
