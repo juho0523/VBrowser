@@ -78,6 +78,7 @@
       listeners.get(api + '.' + event)?.delete(cb);
     },
     hasListener: (api, event, cb) => !!listeners.get(api + '.' + event)?.has(cb),
+    hasAnyListener: (api, event) => (listeners.get(api + '.' + event)?.size || 0) > 0,
   };
   try {
     contextBridge.exposeInMainWorld('__vbrowserExtensionBridge', bridge);
@@ -111,7 +112,7 @@
         addListener: (cb) => bridge.addListener(api, name, cb),
         removeListener: (cb) => bridge.removeListener(api, name, cb),
         hasListener: (cb) => bridge.hasListener(api, name, cb),
-        hasListeners: () => bridge.hasListener(api, name, null) || false,
+        hasListeners: () => bridge.hasAnyListener(api, name),
       };
     }
     function define(name, value) {
@@ -156,12 +157,78 @@
       onDetach: event('debugger', 'onDetach'),
     });
 
-    // tabs.group / ungroup are missing from both Electron and the API layer.
-    if (chrome.tabs && !chrome.tabs.group) {
+    // Electron's native chrome.tabs/chrome.windows queries are scoped to
+    // this extension's own session: the supervisor extension would only
+    // ever see its own windows, never the VBs. Override the methods and
+    // let the host answer with every window this holder may reach (a VB:
+    // only its own; the supervisor: all of them). Events stay native:
+    // VB windows are registered in the supervisor's extension store, so
+    // native tab events already broadcast there; merging host copies on
+    // top would double-fire listeners. The shim event is only a fallback
+    // when the native one is missing.
+    function mergedEvent(api, name, nativeEvent) {
+      return nativeEvent && typeof nativeEvent.addListener === 'function'
+        ? nativeEvent
+        : event(api, name);
+    }
+    if (chrome.tabs) {
+      const nativeTabs = chrome.tabs;
+      const tabsShim = {
+        TAB_ID_NONE: -1,
+        query: (...a) => call('tabs', 'query', a),
+        get: (...a) => call('tabs', 'get', a),
+        getCurrent: (...a) => call('tabs', 'getCurrent', a),
+        getAllInWindow: (...a) => call('tabs', 'getAllInWindow', a),
+        create: (...a) => call('tabs', 'create', a),
+        update: (...a) => call('tabs', 'update', a),
+        remove: (...a) => call('tabs', 'remove', a),
+        reload: (...a) => call('tabs', 'reload', a),
+        goBack: (...a) => call('tabs', 'goBack', a),
+        goForward: (...a) => call('tabs', 'goForward', a),
+        duplicate: (...a) => call('tabs', 'duplicate', a),
+        group: (...a) => call('tabs', 'group', a),
+        ungroup: (...a) => call('tabs', 'ungroup', a),
+        onCreated: mergedEvent('tabs', 'onCreated', nativeTabs.onCreated),
+        onUpdated: mergedEvent('tabs', 'onUpdated', nativeTabs.onUpdated),
+        onActivated: mergedEvent('tabs', 'onActivated', nativeTabs.onActivated),
+        onRemoved: mergedEvent('tabs', 'onRemoved', nativeTabs.onRemoved),
+        onReplaced: nativeTabs.onReplaced,
+        onHighlighted: nativeTabs.onHighlighted,
+        onDetached: nativeTabs.onDetached,
+        onAttached: nativeTabs.onAttached,
+        onMoved: nativeTabs.onMoved,
+        onZoomChange: nativeTabs.onZoomChange,
+      };
       try {
-        chrome.tabs.group = (...a) => call('tabs', 'group', a);
-        chrome.tabs.ungroup = (...a) => call('tabs', 'ungroup', a);
-      } catch { /* frozen tabs object; grouping stays unavailable */ }
+        Object.defineProperty(chrome, 'tabs',
+          { value: tabsShim, enumerable: true, configurable: true });
+      } catch {
+        try { Object.assign(nativeTabs, tabsShim); } catch { /* frozen; native tabs stay */ }
+      }
+    }
+    const nativeWindows = chrome.windows;
+    const windowsShim = {
+      WINDOW_ID_NONE: -1,
+      WINDOW_ID_CURRENT: -2,
+      getCurrent: (...a) => call('windows', 'getCurrent', a),
+      getLastFocused: (...a) => call('windows', 'getLastFocused', a),
+      getAll: (...a) => call('windows', 'getAll', a),
+      get: (...a) => call('windows', 'get', a),
+      create: (...a) => call('windows', 'create', a),
+      update: (...a) => call('windows', 'update', a),
+      remove: (...a) => call('windows', 'remove', a),
+      onCreated: mergedEvent('windows', 'onCreated', nativeWindows?.onCreated),
+      onRemoved: mergedEvent('windows', 'onRemoved', nativeWindows?.onRemoved),
+      onFocusChanged: nativeWindows?.onFocusChanged,
+      onBoundsChanged: nativeWindows?.onBoundsChanged,
+    };
+    if (!define('windows', windowsShim) && nativeWindows) {
+      try {
+        Object.defineProperty(chrome, 'windows',
+          { value: windowsShim, enumerable: true, configurable: true });
+      } catch {
+        try { Object.assign(nativeWindows, windowsShim); } catch { /* frozen */ }
+      }
     }
 
     // Fallbacks used only when the API layer did not inject these.

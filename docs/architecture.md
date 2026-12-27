@@ -71,7 +71,7 @@ The mapping the extension experiences:
 
 | File | Runs in | Responsibility |
 |---|---|---|
-| `main.js` | Electron main process | Everything structural: holder/window lifecycle, session partitions, layout (single/grid, supervisor divider), toolbar state, extension scan/load/repair, API-layer wiring, shim IPC handlers with scope enforcement, context menus, downloads, shortcuts, config persistence, diagnostics, `[vb]`/`[vb-sw]` logging |
+| `main.js` | Electron main process | Everything structural: holder/window lifecycle, session partitions, layout (single/grid/split, supervisor and split dividers), toolbar state, extension scan/load/repair, API-layer wiring, shim IPC handlers with scope enforcement, context menus, downloads, shortcuts, config persistence, diagnostics, `[vb]`/`[vb-sw]` logging |
 | `toolbar.html` | Host window (top strip) | Stateless rendering of host state: holder chips, window chips, address bar, extension picker, status line. Sends user actions to `main.js` over IPC |
 | `preload.js` | Toolbar + divider views | Narrow IPC bridge (`window.vbrowser`) between toolbar UI and main process. Guest pages get no preload and no Node access |
 | `extension-compat-preload.js` | Extension pages + extension service workers, per holder | Defines the Chrome APIs Electron and the API layer lack, forwarding each call to the host over the `vbrowser-extension-api` IPC channel. A per-holder copy is generated into userData with the holder id baked in |
@@ -91,6 +91,20 @@ The mapping the extension experiences:
   in the **same** holder, so a page can never leak into another session.
 - The **focused holder** drives the toolbar: address bar, navigation,
   window chips, and the Extension button all act on it.
+
+### Layout modes
+
+The guest area (right of the supervisor panel, left of the docked extension
+panel) has three layouts: **single** (active VB fills it), **grid** (every
+VB's active window in a cell), and **split** (Chrome-style split view: two
+panes side by side, each showing any holder's window, cross-VB allowed).
+Split panes have headers labeling holder + title, a draggable divider with
+a persisted ratio and minimum pane width, and a focused pane that drives
+the toolbar; activating another window replaces the focused pane, and
+Alt+click / right-click on a chip sends that window to the other pane.
+Panes and ratio persist in config; closing a pane's window or holder
+refills the pane or exits split. Layout is purely host-side placement of
+`WebContentsView`s — the extension tab model is unchanged.
 
 ## How control flows
 
@@ -159,7 +173,8 @@ The mapping the extension experiences:
 ## State and persistence
 
 Holder/window structure, last URLs, supervisor visibility and width, focused
-holder, layout mode, and the chosen extension path are saved atomically
+holder, layout mode (including split panes and divider ratio), and the
+chosen extension path are saved atomically
 (temp file + rename) to a config file in userData and restored on restart.
 Session data persists through the partitions. Generated per-holder compat
 preloads also live in userData.

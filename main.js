@@ -35,6 +35,13 @@ const SUPERVISOR_WIDTH_MIN = 280;
 const SUPERVISOR_WIDTH_MAX = 760;
 const START_URL = 'https://muse.ai';
 let win = null, toolbar = null, divider = null, activeGuestId = null, layout = 'single';
+// Chrome-style split view: two panes side by side in the guest area, each
+// showing any holder's window (cross-VB allowed). splitPanes[i] =
+// { holderId, winId }; splitRatio is the left pane's share of the area.
+let splitPanes = null, splitRatio = 0.5, splitFocusIndex = 0;
+let splitDivider = null, splitHeaders = [null, null], splitHeaderKeys = ['', ''];
+let lastSplitAreaWidth = 0;
+const SPLIT_HEADER_HEIGHT = 28, SPLIT_MIN_PANE = 240;
 let focusedHolderId = 'supervisor';
 let toolbarExpanded = false;
 let nextGuestNumber = 1, extensionPath = null, extensionManifest = null;
@@ -117,7 +124,11 @@ function loadConfig() {
     nextGuestNumber = c.nextGuestNumber || 1;
     if (typeof c.supervisorVisible === 'boolean') supervisorVisible = c.supervisorVisible;
     if (typeof c.toolbarExpanded === 'boolean') toolbarExpanded = c.toolbarExpanded;
-    if (c.layout === 'grid' || c.layout === 'single') layout = c.layout;
+    if (['grid', 'single', 'split'].includes(c.layout)) layout = c.layout;
+    if (Array.isArray(c.splitPanes) && c.splitPanes.length === 2 &&
+        c.splitPanes.every(p => p && p.holderId && p.winId)) splitPanes = c.splitPanes;
+    if (Number.isFinite(c.splitRatio)) splitRatio = Math.min(0.85, Math.max(0.15, c.splitRatio));
+    if (layout === 'split' && !splitPanes) layout = 'single';
     if (Number.isFinite(c.extensionPanelWidth)) {
       extensionPanelWidth = Math.min(640, Math.max(300, c.extensionPanelWidth));
     }
@@ -142,7 +153,7 @@ function saveConfig() {
     const tmp = configPath() + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({
       extensionPath, nextGuestNumber, supervisorVisible, toolbarExpanded,
-      supervisorWidth, extensionPanelWidth, layout,
+      supervisorWidth, extensionPanelWidth, layout, splitPanes, splitRatio,
       activeGuestId, focusedHolderId,
       supervisor: supervisor ? serializeHolder(supervisor) : null,
       guests: [...guests.values()].map(serializeHolder),
@@ -330,6 +341,72 @@ function findTabForExtension(holder, tabId) {
   }
   return null;
 }
+// Electron's native chrome.tabs is scoped to the extension's own session,
+// so the supervisor extension only ever saw its own windows and never the
+// VBs (reproduced 2026-12-27 with a test extension: the supervisor store
+// held all 3 tabs, yet tabs.query({}) returned only its own). The compat
+// preload therefore overrides chrome.tabs/chrome.windows and forwards here,
+// where the scope rule above decides what each holder can reach.
+function tabObject(holder, winId, entry, index) {
+  const wc = entry.view.webContents;
+  let bounds = {};
+  try { bounds = entry.view.getBounds(); } catch { /* not laid out yet */ }
+  return {
+    id: wc.id,
+    windowId: win ? win.id : 0,
+    index: index ?? 0,
+    groupId: tabGroupOverrides.has(wc.id) ? tabGroupOverrides.get(wc.id) : holderGroupId(holder),
+    active: focusedHolderId === holder.id && holder.activeWindowId === winId,
+    highlighted: focusedHolderId === holder.id && holder.activeWindowId === winId,
+    pinned: false,
+    audible: (() => { try { return wc.isCurrentlyAudible(); } catch { return false; } })(),
+    mutedInfo: { muted: (() => { try { return wc.isAudioMuted(); } catch { return false; } })() },
+    discarded: false,
+    autoDiscardable: true,
+    frozen: false,
+    incognito: false,
+    status: (() => { try { return wc.isLoading() ? 'loading' : 'complete'; } catch { return 'complete'; } })(),
+    title: wc.getTitle() || '',
+    url: wc.getURL() || '',
+    pendingUrl: '',
+    favIconUrl: entry.favIconUrl || '',
+    width: bounds.width || 0,
+    height: bounds.height || 0,
+    sessionId: holder.id,
+  };
+}
+function visibleTabsFor(holder) {
+  const tabs = [];
+  for (const h of visibleHoldersFor(holder)) {
+    let index = 0;
+    for (const [winId, entry] of h.windows) tabs.push(tabObject(h, winId, entry, index++));
+  }
+  return tabs;
+}
+function matchPattern(pattern, value) {
+  if (typeof pattern !== 'string') return true;
+  const re = new RegExp('^' + pattern.split('*').map(part =>
+    part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+  return re.test(value || '');
+}
+function windowObject(holder, populate) {
+  const b = win ? win.getBounds() : { x: 0, y: 0, width: 0, height: 0 };
+  const obj = {
+    id: win ? win.id : 0,
+    focused: true,
+    top: b.y, left: b.x, width: b.width, height: b.height,
+    type: 'normal', state: 'normal', incognito: false, alwaysOnTop: false,
+  };
+  if (populate) obj.tabs = visibleTabsFor(holder);
+  return obj;
+}
+function propsFocused(a) { return !!(a[1] && a[1].focused); }
+// Tab events are NOT re-emitted by the host: every VB window is registered
+// in the supervisor's electron-chrome-extensions store, so native
+// tabs.onCreated/onUpdated/onActivated/onRemoved already broadcast to the
+// supervisor extension (seen in the v0.7.1 Windows log for guest tabs).
+// Only tabs.query/get were session-scoped. Host copies on top of the
+// native events would double-fire every listener.
 function emitExtensionEvent(holderId, api, event, args) {
   const subs = extensionSubscribers.get(holderId);
   if (!subs) return;
@@ -481,6 +558,119 @@ async function handleExtensionApi({ holderId, extensionId, api, method, args }) 
     }
     for (const id of tabIds) if (findTabForExtension(holder, id)) tabGroupOverrides.set(id, groupId);
     return groupId;
+  }
+  if (api === 'tabs' && method !== 'group' && method !== 'ungroup') {
+    if (method === 'query') {
+      const q = a[0] || {};
+      return visibleTabsFor(holder).filter(t =>
+        (q.active === undefined || q.active === t.active) &&
+        (q.pinned === undefined || q.pinned === t.pinned) &&
+        (q.audible === undefined || q.audible === t.audible) &&
+        (q.muted === undefined || q.muted === t.mutedInfo.muted) &&
+        (q.highlighted === undefined || q.highlighted === t.highlighted) &&
+        (q.discarded === undefined || q.discarded === t.discarded) &&
+        (q.autoDiscardable === undefined || q.autoDiscardable === t.autoDiscardable) &&
+        (q.frozen === undefined || q.frozen === t.frozen) &&
+        (q.groupId === undefined || q.groupId === t.groupId) &&
+        (q.status === undefined || q.status === t.status) &&
+        (q.title === undefined || matchPattern(q.title, t.title)) &&
+        (q.url === undefined || (Array.isArray(q.url)
+          ? q.url.some(p => matchPattern(p, t.url)) : matchPattern(q.url, t.url))) &&
+        (q.index === undefined || q.index === t.index) &&
+        // One host window holds every tab, so current/last-focused window
+        // matches all visible tabs and its negation matches none.
+        (q.currentWindow === undefined || q.currentWindow === true) &&
+        (q.lastFocusedWindow === undefined || q.lastFocusedWindow === true) &&
+        (q.windowId === undefined || q.windowId === -2 || q.windowId === t.windowId));
+    }
+    if (method === 'get') {
+      const loc = findTabForExtension(holder, a[0]);
+      if (!loc) throw new Error(`No tab with id: ${a[0]}`);
+      return tabObject(loc.holder, loc.winId, loc.entry);
+    }
+    if (method === 'getCurrent') {
+      const focused = focusedHolder();
+      if (!focused || !visibleHoldersFor(holder).includes(focused)) return undefined;
+      const entry = focused.windows.get(focused.activeWindowId);
+      return entry ? tabObject(focused, focused.activeWindowId, entry) : undefined;
+    }
+    if (method === 'getAllInWindow') return visibleTabsFor(holder);
+    if (method === 'create') {
+      const details = a[0] || {};
+      const target = holder.isSupervisor ? (guests.get(activeGuestId) || holder) : holder;
+      const prevFocused = focusedHolderId;
+      const prevActive = target.activeWindowId;
+      const winId = createWindow(target, { url: details.url || null });
+      if (details.active === false) {
+        if (prevActive && target.windows.has(prevActive)) target.activeWindowId = prevActive;
+        focusedHolderId = prevFocused;
+        relayout(); saveConfig(); sendState();
+      } else {
+        activateWindow(target, winId);
+      }
+      return tabObject(target, winId, target.windows.get(winId));
+    }
+    // Remaining methods act on one tab (explicit id, or the focused tab).
+    const tabId = typeof a[0] === 'number' ? a[0] : null;
+    const props = (typeof a[0] === 'object' && a[0]) || a[1] || {};
+    const loc = tabId !== null
+      ? findTabForExtension(holder, tabId)
+      : (() => { const f = focusedHolder();
+          return f && visibleHoldersFor(holder).includes(f) && f.activeWindowId
+            ? { holder: f, winId: f.activeWindowId, entry: f.windows.get(f.activeWindowId) }
+            : null; })();
+    if (method === 'remove') {
+      const ids = Array.isArray(a[0]) ? a[0] : [a[0]];
+      for (const id of ids) {
+        const l = findTabForExtension(holder, id);
+        if (!l) continue;
+        if (l.holder.windows.size <= 1) l.entry.view.webContents.loadURL(START_URL);
+        else closeWindow(l.holder.id, l.winId);
+      }
+      return null;
+    }
+    if (!loc) throw new Error(`No tab with id: ${tabId}`);
+    const wc = loc.entry.view.webContents;
+    if (method === 'update') {
+      if (props.url) await wc.loadURL(props.url);
+      if (typeof props.muted === 'boolean') wc.setAudioMuted(props.muted);
+      if (props.active) activateWindow(loc.holder, loc.winId);
+      return tabObject(loc.holder, loc.winId, loc.entry);
+    }
+    if (method === 'reload') { wc.reload(); return null; }
+    if (method === 'goBack') { if (wc.navigationHistory?.canGoBack()) wc.navigationHistory.goBack(); return null; }
+    if (method === 'goForward') { if (wc.navigationHistory?.canGoForward()) wc.navigationHistory.goForward(); return null; }
+    if (method === 'duplicate') {
+      const winId = createWindow(loc.holder, { url: wc.getURL() || null });
+      activateWindow(loc.holder, winId);
+      return tabObject(loc.holder, winId, loc.holder.windows.get(winId));
+    }
+  }
+  if (api === 'windows') {
+    const populate = !!(a[0] && typeof a[0] === 'object' && a[0].populate) ||
+      !!(a[1] && typeof a[1] === 'object' && a[1].populate);
+    if (method === 'getCurrent' || method === 'getLastFocused' || method === 'get') {
+      return windowObject(holder, populate);
+    }
+    if (method === 'getAll') return [windowObject(holder, populate)];
+    if (method === 'create') {
+      const details = a[0] || {};
+      const url = Array.isArray(details.url) ? details.url[0] : details.url;
+      if (holder.isSupervisor) {
+        const id = await createGuest(null, true, url || null);
+        const guest = guests.get(id);
+        if (guest?.activeWindowId) activateWindow(guest, guest.activeWindowId);
+      } else {
+        const winId = createWindow(holder, { url: url || null });
+        activateWindow(holder, winId);
+      }
+      return windowObject(holder, true);
+    }
+    if (method === 'update') {
+      if (propsFocused(a)) { const f = focusedHolder(); if (f?.activeWindowId) activateWindow(f, f.activeWindowId); }
+      return windowObject(holder, populate);
+    }
+    if (method === 'remove') return null; // one host window only
   }
   if (api === 'debugger') {
     if (method === 'getTargets') {
@@ -917,7 +1107,7 @@ function writeDiagnosticReport() {
   lines.push(`Electron: ${process.versions.electron} / Chrome: ${process.versions.chrome} / Node: ${process.versions.node}`);
   lines.push(`Extension API layer: ${ElectronChromeExtensions ? 'electron-chrome-extensions loaded' : 'unavailable'}`);
   lines.push('Compatibility shims: sidePanel, tabGroups, debugger, tabs.group/ungroup (host IPC)');
-  lines.push(`Layout: ${layout} · Supervisor width: ${supervisorWidth} · Focused: ${focusedHolderId} · Active VB: ${activeGuestId}`);
+  lines.push(`Layout: ${layout}${layout === 'split' ? ` panes=${JSON.stringify(splitPanes)} ratio=${splitRatio.toFixed(2)}` : ''} · Supervisor width: ${supervisorWidth} · Focused: ${focusedHolderId} · Active VB: ${activeGuestId}`);
   lines.push('');
   lines.push(`Selected extension path: ${extensionPath || '(none)'}`);
   if (extensionManifest) {
@@ -996,9 +1186,18 @@ function createWindow(holder, saved) {
   holder.windows.set(winId, entry);
   win.contentView.addChildView(view);
   const wc = view.webContents;
-  const notify = () => sendState();
+  const notify = () => {
+    sendState();
+    // Keep the split pane header's title current without a full relayout.
+    if (layout === 'split' && splitPanes) {
+      const i = splitPanes.findIndex(p => p.holderId === holder.id && p.winId === winId);
+      if (i >= 0) updateSplitHeader(i, holder, entry,
+        focusedHolderId === holder.id && holder.activeWindowId === winId && splitFocusIndex === i);
+    }
+  };
   ['page-title-updated', 'did-navigate-in-page', 'did-finish-load']
     .forEach(ev => wc.on(ev, notify));
+  wc.on('page-favicon-updated', (_e, favicons) => { entry.favIconUrl = favicons?.[0] || ''; });
   wc.on('did-navigate', (_e, url) => {
     if (url && !url.startsWith('chrome-extension://')) { entry.lastUrl = url; saveConfig(); }
     sendState();
@@ -1008,9 +1207,13 @@ function createWindow(holder, saved) {
   // those must not steal the focused holder.
   wc.on('before-mouse-event', (_e, mouse) => {
     if (!startupComplete || mouse.type !== 'mouseDown') return;
-    if (holder.activeWindowId !== winId) return;
-    if (focusedHolderId !== holder.id) {
-      activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+    const paneIndex = layout === 'split' && splitPanes
+      ? splitPanes.findIndex(p => p.holderId === holder.id && p.winId === winId) : -1;
+    if (paneIndex < 0 && holder.activeWindowId !== winId) return;
+    if (focusedHolderId !== holder.id || holder.activeWindowId !== winId ||
+        (paneIndex >= 0 && splitFocusIndex !== paneIndex)) {
+      if (paneIndex >= 0) splitFocusIndex = paneIndex;
+      activateWindow(holder, winId, { keepLayout: layout !== 'single' });
     }
   });
   wc.on('before-input-event', (e, input) => {
@@ -1045,7 +1248,7 @@ function cycleWindow(holder, delta) {
   if (!ids.length) return;
   const index = ids.indexOf(holder.activeWindowId);
   const next = ids[(index + delta + ids.length) % ids.length];
-  activateWindow(holder, next, { keepLayout: layout === 'grid' });
+  activateWindow(holder, next, { keepLayout: layout !== 'single' });
   holder.windows.get(next)?.view.webContents.focus();
 }
 
@@ -1055,7 +1258,7 @@ function handleShortcut(holder, winId, input) {
   const key = (input.key || '').toLowerCase();
   if (mod && key === 't') {
     const id = createWindow(holder);
-    activateWindow(holder, id, { keepLayout: layout === 'grid' });
+    activateWindow(holder, id, { keepLayout: layout !== 'single' });
     holder.windows.get(id)?.view.webContents.focus();
     return true;
   }
@@ -1089,7 +1292,7 @@ function showContextMenu(holder, winId, params) {
     template.push(
       { label: 'Open link in new window', click: () => {
         const id = createWindow(holder, { url: params.linkURL });
-        activateWindow(holder, id, { keepLayout: layout === 'grid' });
+        activateWindow(holder, id, { keepLayout: layout !== 'single' });
       } },
       { label: 'Copy link address', click: () => clipboard.writeText(params.linkURL) },
       { type: 'separator' },
@@ -1128,8 +1331,16 @@ function showContextMenu(holder, winId, params) {
   Menu.buildFromTemplate(template).popup({ window: win });
 }
 
-function activateWindow(holder, winId, { keepLayout = layout === 'grid' } = {}) {
+function activateWindow(holder, winId, { keepLayout = layout !== 'single' } = {}) {
   if (!holder || !holder.windows.has(winId)) return;
+  if (layout === 'split' && splitPanes && startupComplete) {
+    // Already in a pane: just focus that pane. Otherwise the activated
+    // window replaces the focused pane, like picking a tab in Chrome's
+    // split view; the other pane stays put.
+    const paneIndex = splitPanes.findIndex(p => p.holderId === holder.id && p.winId === winId);
+    if (paneIndex >= 0) splitFocusIndex = paneIndex;
+    else splitPanes[splitFocusIndex] = { holderId: holder.id, winId };
+  }
   const changed = holder.activeWindowId !== winId || focusedHolderId !== holder.id;
   holder.activeWindowId = winId;
   focusedHolderId = holder.id;
@@ -1227,8 +1438,99 @@ function closeGuest(id) {
 }
 
 // ---------- layout / state ----------
+// ---------- split view ----------
+function paneEntry(pane) {
+  const holder = pane && holderById(pane.holderId);
+  const entry = holder?.windows.get(pane.winId);
+  return holder && entry ? { holder, winId: pane.winId, entry } : null;
+}
+// A window other than `exclude` to fill a pane: same holder's next window
+// first, then another VB's active window, then the supervisor's.
+function splitCandidate(exclude) {
+  const ordered = [];
+  const focused = focusedHolder();
+  if (focused && !focused.isSupervisor) ordered.push(focused);
+  ordered.push(...guests.values());
+  if (supervisor) ordered.push(supervisor);
+  for (const holder of ordered) {
+    const winIds = [holder.activeWindowId, ...holder.windows.keys()];
+    for (const winId of winIds) {
+      if (!winId || !holder.windows.has(winId)) continue;
+      if (exclude && exclude.holderId === holder.id && exclude.winId === winId) continue;
+      return { holderId: holder.id, winId };
+    }
+  }
+  return null;
+}
+function enterSplit(targetPane = null) {
+  const focused = focusedHolder();
+  let left = focused && !focused.isSupervisor && focused.activeWindowId
+    ? { holderId: focused.id, winId: focused.activeWindowId }
+    : splitCandidate(null);
+  if (!left) return false;
+  let right = targetPane && !(targetPane.holderId === left.holderId && targetPane.winId === left.winId)
+    ? targetPane : splitCandidate(left);
+  if (!right) {
+    // Only one window exists: open a second one in the same holder.
+    const holder = holderById(left.holderId);
+    const winId = createWindow(holder);
+    right = { holderId: holder.id, winId };
+  }
+  splitPanes = [left, right];
+  splitFocusIndex = targetPane ? 1 : 0;
+  layout = 'split';
+  const focusPane = paneEntry(splitPanes[splitFocusIndex]);
+  if (focusPane) activateWindow(focusPane.holder, focusPane.winId);
+  relayout(); saveConfig(); sendState();
+  return true;
+}
+function exitSplit() {
+  layout = 'single';
+  relayout(); saveConfig(); sendState();
+}
+// Keep panes pointing at live, distinct windows after closes. Runs from
+// relayout, but only once startup restore finished (before that, holders
+// may not exist yet and the saved panes must not be discarded).
+function validateSplit() {
+  if (layout !== 'split' || !startupComplete) return;
+  if (!splitPanes) { layout = 'single'; return; }
+  for (let i = 0; i < 2; i++) {
+    const other = splitPanes[1 - i];
+    const dup = other && splitPanes[i].holderId === other.holderId &&
+      splitPanes[i].winId === other.winId;
+    if (!paneEntry(splitPanes[i]) || dup) {
+      const fill = splitCandidate(other);
+      if (!fill) { layout = 'single'; splitPanes = null; return; }
+      splitPanes[i] = fill;
+    }
+  }
+}
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function updateSplitHeader(index, holder, entry, focusedPane) {
+  const header = splitHeaders[index];
+  if (!header) return;
+  const label = `${holder.isSupervisor ? 'Supervisor' : holder.name} · ${entry.view.webContents.getTitle() || 'Untitled'}`;
+  const key = `${focusedPane}|${label}`;
+  if (splitHeaderKeys[index] === key) return;
+  splitHeaderKeys[index] = key;
+  const dotColor = holder.isSupervisor ? '#2e9e5b' : '#3b82f6';
+  const bg = focusedPane ? '#2c2c3d' : '#1d1d27';
+  const fg = focusedPane ? '#eee' : '#a1a1aa';
+  header.webContents.loadURL('data:text/html,' + encodeURIComponent(
+    `<body onmousedown="window.host.focusSplitPane(${index})" style="margin:0;height:100vh;display:flex;align-items:center;gap:7px;padding:0 8px;` +
+    `font:12px system-ui,sans-serif;background:${bg};color:${fg};border-bottom:2px solid ${focusedPane ? '#4a5cff' : '#33333f'};box-sizing:border-box;cursor:pointer;user-select:none">` +
+    `<span style="width:8px;height:8px;border-radius:50%;background:${dotColor};flex:none"></span>` +
+    `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(label)}</span>` +
+    '<button title="Exit split view" onmousedown="event.stopPropagation()" onclick="event.stopPropagation();window.host.toggleSplit()" ' +
+    'style="margin-left:auto;border:0;background:transparent;color:inherit;font-size:13px;cursor:pointer;padding:1px 5px;flex:none">\u00d7</button></body>'));
+}
+
 function relayout() {
   if (!win || !toolbar) return;
+  validateSplit();
   const { width, height } = win.getContentBounds();
   const top = toolbarHeight();
   toolbar.setBounds({ x: 0, y: 0, width, height: top });
@@ -1244,39 +1546,84 @@ function relayout() {
   }
   if (supervisor) {
     for (const [winId, w] of supervisor.windows) {
-      const active = supervisorVisible && winId === supervisor.activeWindowId;
+      // A supervisor window shown in a split pane lives there, not in the
+      // left panel (one view, one place).
+      const inPane = layout === 'split' && splitPanes?.some(
+        p => p.holderId === 'supervisor' && p.winId === winId);
+      const active = supervisorVisible && winId === supervisor.activeWindowId && !inPane;
       w.view.setVisible(active);
       if (active) w.view.setBounds({ x: 0, y: top, width: supW, height: height - top });
     }
   }
   const area = { x: supW, y: top, width: contentW - supW, height: height - top };
   const list = [...guests.entries()];
-  for (const [, g] of list) {
+  const inSplitPane = (holderId, winId) => layout === 'split' && splitPanes?.some(
+    p => p.holderId === holderId && p.winId === winId);
+  for (const [id, g] of list) {
     for (const [winId, w] of g.windows) {
-      if (winId !== g.activeWindowId) w.view.setVisible(false);
+      if (winId !== g.activeWindowId && !inSplitPane(id, winId)) w.view.setVisible(false);
     }
   }
-  if (layout === 'grid' && list.length > 1) {
-    const cols = Math.ceil(Math.sqrt(list.length));
-    const rows = Math.ceil(list.length / cols);
-    const cellW = Math.floor(area.width / cols), cellH = Math.floor(area.height / rows);
-    list.forEach(([, g], i) => {
-      const entry = g.windows.get(g.activeWindowId);
-      if (!entry) return;
-      entry.view.setVisible(true);
-      entry.view.setBounds({
-        x: area.x + (i % cols) * cellW,
-        y: area.y + Math.floor(i / cols) * cellH,
-        width: cellW, height: cellH,
+  if (layout === 'split' && splitPanes) {
+    lastSplitAreaWidth = area.width;
+    const minPane = Math.min(SPLIT_MIN_PANE, Math.floor(area.width / 2));
+    const leftW = Math.min(area.width - minPane,
+      Math.max(minPane, Math.round(area.width * splitRatio)));
+    const paneRects = [
+      { x: area.x, width: leftW },
+      { x: area.x + leftW, width: area.width - leftW },
+    ];
+    // Hide every guest window that is not in a pane (supervisor handled above).
+    for (const [id, g] of list) {
+      for (const [winId, w] of g.windows) {
+        if (!inSplitPane(id, winId)) w.view.setVisible(false);
+      }
+    }
+    splitPanes.forEach((pane, i) => {
+      const found = paneEntry(pane);
+      const header = splitHeaders[i];
+      if (!found) { header?.setVisible(false); return; }
+      if (header) {
+        header.setVisible(true);
+        header.setBounds({ x: paneRects[i].x, y: area.y, width: paneRects[i].width, height: SPLIT_HEADER_HEIGHT });
+        updateSplitHeader(i, found.holder, found.entry,
+          focusedHolderId === pane.holderId && found.holder.activeWindowId === pane.winId && splitFocusIndex === i);
+      }
+      found.entry.view.setVisible(true);
+      found.entry.view.setBounds({
+        x: paneRects[i].x, y: area.y + SPLIT_HEADER_HEIGHT,
+        width: paneRects[i].width, height: area.height - SPLIT_HEADER_HEIGHT,
       });
     });
+    if (splitDivider) {
+      splitDivider.setVisible(true);
+      splitDivider.setBounds({ x: area.x + leftW - 3, y: area.y, width: 6, height: area.height });
+    }
   } else {
-    for (const [id, g] of list) {
-      const entry = g.windows.get(g.activeWindowId);
-      if (!entry) continue;
-      const active = id === activeGuestId;
-      entry.view.setVisible(active);
-      if (active) entry.view.setBounds(area);
+    splitHeaders.forEach(h => h?.setVisible(false));
+    splitDivider?.setVisible(false);
+    if (layout === 'grid' && list.length > 1) {
+      const cols = Math.ceil(Math.sqrt(list.length));
+      const rows = Math.ceil(list.length / cols);
+      const cellW = Math.floor(area.width / cols), cellH = Math.floor(area.height / rows);
+      list.forEach(([, g], i) => {
+        const entry = g.windows.get(g.activeWindowId);
+        if (!entry) return;
+        entry.view.setVisible(true);
+        entry.view.setBounds({
+          x: area.x + (i % cols) * cellW,
+          y: area.y + Math.floor(i / cols) * cellH,
+          width: cellW, height: cellH,
+        });
+      });
+    } else {
+      for (const [id, g] of list) {
+        const entry = g.windows.get(g.activeWindowId);
+        if (!entry) continue;
+        const active = id === activeGuestId;
+        entry.view.setVisible(active);
+        if (active) entry.view.setBounds(area);
+      }
     }
   }
   if (extensionPopup) {
@@ -1314,7 +1661,8 @@ function holderState(h) {
 function sendState() {
   if (!toolbar || toolbar.webContents.isDestroyed()) return;
   toolbar.webContents.send('state', {
-    layout, activeGuestId, focusedHolderId, extensionPath, diagnosticPath,
+    layout, splitPanes, splitRatio, splitFocusIndex,
+    activeGuestId, focusedHolderId, extensionPath, diagnosticPath,
     supervisorVisible, toolbarExpanded, supervisorWidth,
     notice: notice && Date.now() - notice.at < 12000 ? notice.text : null,
     extensionPopupHolderId: extensionPopup?.holderId || null,
@@ -1365,6 +1713,24 @@ app.whenReady().then(() => {
     '<script>let drag=null;addEventListener("mousedown",e=>{drag=e.screenX});' +
     'addEventListener("mousemove",e=>{if(drag!==null){window.host.resizeSupervisor(e.screenX-drag);drag=e.screenX}});' +
     'addEventListener("mouseup",()=>drag=null)</script></body>'));
+  splitHeaders = [0, 1].map(() => {
+    const header = new WebContentsView({ webPreferences: {
+      preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
+    }});
+    header.setVisible(false);
+    win.contentView.addChildView(header);
+    return header;
+  });
+  splitDivider = new WebContentsView({ webPreferences: {
+    preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false,
+  }});
+  splitDivider.setVisible(false);
+  win.contentView.addChildView(splitDivider);
+  splitDivider.webContents.loadURL('data:text/html,' + encodeURIComponent(
+    '<body style="margin:0;height:100vh;cursor:col-resize;background:transparent">' +
+    '<script>let drag=null;addEventListener("mousedown",e=>{drag=e.screenX});' +
+    'addEventListener("mousemove",e=>{if(drag!==null){window.host.resizeSplit(e.screenX-drag);drag=e.screenX}});' +
+    'addEventListener("mouseup",()=>drag=null)</script></body>'));
   toolbar.webContents.on('did-finish-load', async () => {
     await createSupervisor(config.supervisor || null, config.supervisorUrl || null);
     if (savedGuests.length) {
@@ -1412,7 +1778,7 @@ app.whenReady().then(() => {
   ipcMain.on('select-holder', (_e, id) => {
     const holder = holderById(id);
     if (holder?.activeWindowId) {
-      activateWindow(holder, holder.activeWindowId, { keepLayout: layout === 'grid' });
+      activateWindow(holder, holder.activeWindowId, { keepLayout: layout !== 'single' });
       holder.windows.get(holder.activeWindowId)?.view.webContents.focus();
     }
   });
@@ -1420,14 +1786,14 @@ app.whenReady().then(() => {
     const holder = focusedHolder();
     if (!holder) return;
     const winId = createWindow(holder);
-    activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+    activateWindow(holder, winId, { keepLayout: layout !== 'single' });
     holder.windows.get(winId)?.view.webContents.focus();
   });
   ipcMain.on('close-window', (_e, winId) => closeWindow(focusedHolderId, winId));
   ipcMain.on('select-window', (_e, winId) => {
     const holder = focusedHolder();
     if (holder) {
-      activateWindow(holder, winId, { keepLayout: layout === 'grid' });
+      activateWindow(holder, winId, { keepLayout: layout !== 'single' });
       holder.windows.get(winId)?.view.webContents.focus();
     }
   });
@@ -1441,6 +1807,44 @@ app.whenReady().then(() => {
   ipcMain.on('toggle-layout', () => {
     layout = layout === 'single' ? 'grid' : 'single';
     relayout(); saveConfig(); sendState();
+  });
+  ipcMain.on('toggle-split', () => {
+    if (layout === 'split') exitSplit();
+    else enterSplit();
+  });
+  ipcMain.on('send-to-split-pane', (_e, holderId, winId) => {
+    const holder = holderById(holderId);
+    if (!holder?.windows.has(winId)) return;
+    const target = { holderId, winId };
+    if (layout !== 'split' || !splitPanes) { enterSplit(target); return; }
+    const otherIndex = 1 - splitFocusIndex;
+    if (splitPanes[otherIndex].holderId === holderId && splitPanes[otherIndex].winId === winId) {
+      splitFocusIndex = otherIndex;
+    } else if (splitPanes[splitFocusIndex].holderId === holderId &&
+        splitPanes[splitFocusIndex].winId === winId) {
+      return; // already the focused pane
+    } else {
+      splitPanes[otherIndex] = target;
+      splitFocusIndex = otherIndex;
+    }
+    activateWindow(holder, winId);
+    holder.windows.get(winId)?.view.webContents.focus();
+    relayout(); saveConfig(); sendState();
+  });
+  ipcMain.on('focus-split-pane', (_e, index) => {
+    if (layout !== 'split' || !splitPanes?.[index]) return;
+    splitFocusIndex = index;
+    const found = paneEntry(splitPanes[index]);
+    if (found) {
+      activateWindow(found.holder, found.winId);
+      found.entry.view.webContents.focus();
+    }
+    relayout(); saveConfig(); sendState();
+  });
+  ipcMain.on('resize-split', (_e, delta) => {
+    if (!lastSplitAreaWidth) return;
+    splitRatio = Math.min(0.85, Math.max(0.15, splitRatio + delta / lastSplitAreaWidth));
+    relayout(); saveConfig();
   });
   ipcMain.on('set-toolbar-expanded', (_e, expanded) => {
     toolbarExpanded = !!expanded;

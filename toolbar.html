@@ -47,6 +47,7 @@
     <button id="add-guest">+ VB</button>
     <span class="spacer"></span>
     <button id="layout" title="Show every VB at once / show one VB">Show all</button>
+    <button id="split" title="Split view: two windows side by side (drag the divider). Alt+click or right-click a VB/window chip to send it to the other pane">Split</button>
     <button id="supervisor-toggle" title="Show/hide the supervisor panel">Supervisor</button>
     <button id="picker-toggle" title="Extension settings">Extensions</button>
     <button id="diagnostic" title="Save a diagnostic report to the Downloads folder">Diagnostics</button>
@@ -81,6 +82,7 @@
   const loadDetectedBtn = document.getElementById('load-detected');
   const supervisorToggleBtn = document.getElementById('supervisor-toggle');
   const layoutBtn = document.getElementById('layout');
+  const splitBtn = document.getElementById('split');
   const pickerToggleBtn = document.getElementById('picker-toggle');
   const extensionPopupBtn = document.getElementById('extension-popup');
   let lastCandidateKey = null;
@@ -160,7 +162,14 @@
       close.onclick = (e) => { e.stopPropagation(); onClose(); };
       el.appendChild(close);
     }
-    el.onclick = onSelect;
+    el.onclick = (e) => {
+      if (e.altKey && options.onSendToSplit) { e.preventDefault(); options.onSendToSplit(); return; }
+      onSelect();
+    };
+    if (options.onSendToSplit) {
+      el.oncontextmenu = (e) => { e.preventDefault(); options.onSendToSplit(); };
+      el.title += ' · Alt+click or right-click: send to other split pane';
+    }
     return el;
   }
   let lastState = null;
@@ -173,6 +182,10 @@
     pickerToggleBtn.className = toolbarExpanded ? 'toggled' : '';
     supervisorToggleBtn.className = state.supervisorVisible ? 'toggled' : '';
     layoutBtn.textContent = state.layout === 'grid' ? 'Show one' : 'Show all';
+    splitBtn.className = state.layout === 'split' ? 'toggled' : '';
+    splitBtn.textContent = state.layout === 'split' ? 'Unsplit' : 'Split';
+    const inSplitPane = (holderId, winId) => state.layout === 'split' &&
+      (state.splitPanes || []).some((p) => p.holderId === holderId && (!winId || p.winId === winId));
 
     const holders = [...(state.supervisor ? [state.supervisor] : []), ...state.guests];
     const focused = holders.find((h) => h.id === state.focusedHolderId) || holders[0];
@@ -182,9 +195,9 @@
     holderChipsEl.innerHTML = '';
     for (const holder of holders) {
       const isSupervisor = holder.id === 'supervisor';
-      const isVisible = isSupervisor
+      const isVisible = inSplitPane(holder.id) || (isSupervisor
         ? state.supervisorVisible
-        : (state.layout === 'grid' || holder.id === state.activeGuestId);
+        : (state.layout === 'grid' || holder.id === state.activeGuestId));
       holderChipsEl.appendChild(chip(
         `${holder.name} (${holder.windows.length})`,
         `${holder.partition} · ${holder.extensionStatus}`,
@@ -194,7 +207,8 @@
         () => window.host.selectHolder(holder.id),
         isSupervisor ? null : () => window.host.closeGuest(holder.id),
         { dot: isVisible && !(focused && holder.id === focused.id),
-          renameId: isSupervisor ? null : holder.id, renameValue: holder.name },
+          renameId: isSupervisor ? null : holder.id, renameValue: holder.name,
+          onSendToSplit: () => window.host.sendToSplitPane(holder.id, holder.activeWindowId) },
       ));
     }
 
@@ -205,9 +219,11 @@
         windowChipsEl.appendChild(chip(
           w.title,
           w.url,
-          'window ' + (w.id === focused.activeWindowId ? 'active' : ''),
+          'window ' + (w.id === focused.activeWindowId ? 'active ' : '') +
+            (inSplitPane(focused.id, w.id) ? 'visible' : ''),
           () => window.host.selectWindow(w.id),
           focused.windows.length > 1 ? () => window.host.closeWindow(w.id) : null,
+          { onSendToSplit: () => window.host.sendToSplitPane(focused.id, w.id) },
         ));
       }
     }
@@ -252,6 +268,7 @@
   document.getElementById('diagnostic').onclick = () => window.host.writeDiagnostic();
   supervisorToggleBtn.onclick = () => window.host.toggleSupervisor();
   layoutBtn.onclick = () => window.host.toggleLayout();
+  splitBtn.onclick = () => window.host.toggleSplit();
   pickerToggleBtn.onclick = () => window.host.setToolbarExpanded(!toolbarExpanded);
   extensionPopupBtn.onclick = () => window.host.toggleExtensionPopup();
   loadDetectedBtn.onclick = () => {
